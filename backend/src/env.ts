@@ -33,6 +33,8 @@ const EnvSchema = z.object({
   GROQ_MODEL: z.string().trim().min(1).default('openai/gpt-oss-20b'),
   LOCAL_LLM_BASE_URL: z.string().trim().min(1).default('http://localhost:11434/v1'),
   LOCAL_LLM_MODEL: z.string().trim().default('qwen3:8b'),
+  SERPER_API_KEY: z.string().trim().optional(),
+  HUNTER_API_KEY: z.string().trim().optional(),
 });
 
 export interface AppEnv {
@@ -50,6 +52,8 @@ export interface AppEnv {
   GROQ_MODEL: string;
   LOCAL_LLM_BASE_URL: string;
   LOCAL_LLM_MODEL: string;
+  SERPER_API_KEY: string | undefined;
+  HUNTER_API_KEY: string | undefined;
   PROJECT_ROOT: string;
 }
 
@@ -91,6 +95,8 @@ export function getEnv(): AppEnv {
     GROQ_MODEL: parsed.data.GROQ_MODEL,
     LOCAL_LLM_BASE_URL: parsed.data.LOCAL_LLM_BASE_URL.replace(/\/+$/, ''),
     LOCAL_LLM_MODEL: parsed.data.LOCAL_LLM_MODEL,
+    SERPER_API_KEY: parsed.data.SERPER_API_KEY || undefined,
+    HUNTER_API_KEY: parsed.data.HUNTER_API_KEY || undefined,
     PROJECT_ROOT,
   };
 

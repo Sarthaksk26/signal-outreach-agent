@@ -44,6 +44,9 @@ interface MockOptions {
   mailerStatus?: Record<string, unknown>;
   scrapeDelayMs?: number;
   processDelayMs?: number;
+  patchDelayMs?: number;
+  enrichDelayMs?: number;
+  enrichResult?: Record<string, unknown>;
 }
 
 async function installApiMocks(page: Page, options: MockOptions = {}) {
@@ -53,6 +56,7 @@ async function installApiMocks(page: Page, options: MockOptions = {}) {
   };
   const patches: Array<{ url: string; body: Record<string, unknown> }> = [];
   const followupSends: string[] = [];
+  const enrichCalls: string[] = [];
   const calls: string[] = [];
 
   await page.route('**/api/**', async (route: Route) => {
@@ -174,10 +178,72 @@ async function installApiMocks(page: Page, options: MockOptions = {}) {
       return;
     }
 
+    if (method === 'POST' && /^\/api\/leads\/\d+\/enrich$/.test(path)) {
+      const rowIndex = Number(path.split('/')[3]);
+      enrichCalls.push(path);
+      if (options.enrichDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.enrichDelayMs));
+      }
+      const existing = state.leads.find((lead) => lead.rowIndex === rowIndex);
+      if (!existing) {
+        await route.fulfill({
+          status: 404,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: false, error: 'Lead not found.' }),
+        });
+        return;
+      }
+      const found = {
+        recruiter_name: 'Priya Sharma',
+        recruiter_email: 'priya.sharma@acme.example',
+        linkedin_url: 'https://www.linkedin.com/in/priya-sharma',
+        notes: 'Suggested Contacts:\n- Rahul Verma — https://www.linkedin.com/in/rahul-verma',
+        ...(options.enrichResult ?? {}),
+      };
+      const updates: Record<string, unknown> = {};
+      const updatedFields: string[] = [];
+      for (const key of ['recruiter_name', 'recruiter_email', 'linkedin_url'] as const) {
+        const current = String((existing as Record<string, unknown>)[key] ?? '').trim();
+        const next = String(found[key] ?? '').trim();
+        if (!current && next) {
+          updates[key] = next;
+          updatedFields.push(key);
+        }
+      }
+      const existingNotes = String((existing as Record<string, unknown>).notes ?? '');
+      const foundNotes = String(found.notes ?? '').trim();
+      if (foundNotes && !existingNotes.includes(foundNotes)) {
+        updates.notes = existingNotes ? `${existingNotes}\n${foundNotes}` : foundNotes;
+        updatedFields.push('notes');
+      }
+      const updated = { ...existing, ...updates };
+      state.leads = state.leads.map((lead) => (lead.rowIndex === rowIndex ? updated : lead));
+      const foundEmail = updatedFields.includes('recruiter_email');
+      const foundLinkedIn = updatedFields.includes('linkedin_url');
+      const message =
+        foundEmail && foundLinkedIn
+          ? 'Found recruiter email & LinkedIn profile'
+          : foundEmail
+            ? 'Found recruiter email'
+            : foundLinkedIn
+              ? 'Found LinkedIn profile'
+              : 'No public email found — use Search on LinkedIn';
+      const summary = { updatedFields, foundEmail, foundLinkedIn, message };
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: true, lead: updated, ...summary, summary }),
+      });
+      return;
+    }
+
     if (method === 'PATCH' && /^\/api\/leads\/\d+$/.test(path)) {
       const rowIndex = Number(path.split('/').pop());
       const body = (request.postDataJSON() ?? {}) as Record<string, unknown>;
       patches.push({ url: path, body });
+      if (options.patchDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.patchDelayMs));
+      }
       const existing = state.leads.find((lead) => lead.rowIndex === rowIndex);
       if (!existing) {
         await route.fulfill({
@@ -270,7 +336,7 @@ async function installApiMocks(page: Page, options: MockOptions = {}) {
     });
   });
 
-  return { state, patches, followupSends, calls };
+  return { state, patches, followupSends, enrichCalls, calls };
 }
 
 function cardFor(page: Page, leadId: string) {
@@ -598,4 +664,231 @@ test('batch send and Send Email Now disable at the daily cap, and URL-only snipe
   await page.getByRole('button', { name: 'Parse & Draft', exact: true }).click();
   await expect(page.getByText(SNIPER_GUARD_MESSAGE)).toBeVisible();
   expect(calls.filter((call) => call.includes('/api/sniper/parse'))).toHaveLength(0);
+});
+
+test('Approve for Batch only disables the clicked lead while its PATCH is pending', async ({
+  page,
+}) => {
+  const leads = [
+    makeLead({ rowIndex: 2, lead_id: 'LEAD-FIRST', status: 'READY_FOR_REVIEW' }),
+    makeLead({ rowIndex: 3, lead_id: 'LEAD-SECOND', status: 'READY_FOR_REVIEW' }),
+  ];
+  const { patches } = await installApiMocks(page, { leads, patchDelayMs: 700 });
+  await page.goto('/');
+
+  const firstCard = cardFor(page, 'LEAD-FIRST');
+  const secondCard = cardFor(page, 'LEAD-SECOND');
+  const firstApprove = firstCard.getByRole('button', { name: 'Approve for Batch', exact: true });
+  const secondApprove = secondCard.getByRole('button', { name: 'Approve for Batch', exact: true });
+
+  await expect(firstApprove).toBeEnabled();
+  await expect(secondApprove).toBeEnabled();
+
+  await firstApprove.click();
+
+  // While Lead 1's PATCH is in flight, only Lead 1 may be busy/disabled.
+  await expect(firstCard.getByRole('button', { name: 'Approving...', exact: true })).toBeDisabled();
+  await expect(secondApprove).toBeEnabled();
+  await expect(secondApprove).toHaveText('Approve for Batch');
+  await expect(secondCard.getByRole('button', { name: 'Save Edits', exact: true })).toBeDisabled();
+
+  // Lead 1 leaves Ready for Review once the PATCH resolves.
+  await expect(firstCard).toHaveCount(0, { timeout: 10_000 });
+  await expect(secondApprove).toBeEnabled();
+  await expect(secondApprove).toHaveText('Approve for Batch');
+
+  // Lead 2 stays fully interactive after its sibling completed.
+  await secondApprove.click();
+  await expect.poll(() => patches.map((patch) => patch.url)).toEqual(['/api/leads/2', '/api/leads/3']);
+  await expect(secondCard).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(() => patches.map((patch) => patch.body.status)).toEqual(['APPROVED', 'APPROVED']);
+});
+
+test('a saved edit keeps the quality-gate bypass after the card remounts on a tab switch', async ({
+  page,
+}) => {
+  const leads = [
+    makeLead({
+      rowIndex: 8,
+      lead_id: 'LEAD-GATE-SAVED',
+      status: 'READY_FOR_REVIEW',
+      eval_status: 'FAIL: missing proof point',
+    }),
+  ];
+  const { patches } = await installApiMocks(page, { leads });
+  await page.goto('/');
+
+  const sendButton = cardFor(page, 'LEAD-GATE-SAVED').getByRole('button', { name: /^Send Email Now/ });
+  await expect(sendButton).toBeDisabled();
+  await expect(cardFor(page, 'LEAD-GATE-SAVED').locator('.action-hint')).toContainText('quality-gate');
+
+  const noteTextarea = cardFor(page, 'LEAD-GATE-SAVED')
+    .locator('label.field', { hasText: 'LinkedIn Note' })
+    .locator('textarea');
+  await noteTextarea.fill('Edited note that makes the draft dirty.');
+  await expect(sendButton).toBeEnabled();
+
+  await cardFor(page, 'LEAD-GATE-SAVED')
+    .getByRole('button', { name: 'Save Edits', exact: true })
+    .click();
+  await expect(cardFor(page, 'LEAD-GATE-SAVED').getByRole('button', { name: 'Saved', exact: true })).toBeVisible();
+  expect(patches).toHaveLength(1);
+  await expect(sendButton).toBeEnabled();
+
+  await openTab(page, 'All');
+  await expect(cardFor(page, 'LEAD-GATE-SAVED')).toBeVisible();
+  await openTab(page, 'Ready for Review');
+  await expect(
+    cardFor(page, 'LEAD-GATE-SAVED').getByRole('button', { name: /^Send Email Now/ }),
+  ).toBeEnabled();
+});
+
+test('an in-flight row action stays locked on that row after switching tabs (no duplicate PATCH)', async ({
+  page,
+}) => {
+  const leads = [makeLead({ rowIndex: 4, lead_id: 'LEAD-REMOUNT', status: 'READY_FOR_REVIEW' })];
+  const { patches } = await installApiMocks(page, { leads, patchDelayMs: 700 });
+  await page.goto('/');
+
+  const approveButton = cardFor(page, 'LEAD-REMOUNT').getByRole('button', {
+    name: 'Approve for Batch',
+    exact: true,
+  });
+  await approveButton.click();
+  await expect(
+    cardFor(page, 'LEAD-REMOUNT').getByRole('button', { name: 'Approving...', exact: true }),
+  ).toBeDisabled();
+
+  // Remount the same row by switching tabs while the PATCH is still in flight.
+  await openTab(page, 'All');
+  const remountedCard = cardFor(page, 'LEAD-REMOUNT');
+  await expect(remountedCard).toBeVisible();
+  await expect(
+    remountedCard.getByRole('button', { name: 'Approving...', exact: true }),
+  ).toBeDisabled();
+  await expect(
+    remountedCard.getByRole('button', { name: 'Approve for Batch', exact: true }),
+  ).toHaveCount(0);
+
+  await expect.poll(() => patches.map((patch) => patch.url)).toEqual(['/api/leads/4']);
+  await expect(remountedCard.getByText('APPROVED', { exact: true })).toBeVisible();
+  expect(patches).toHaveLength(1);
+});
+
+test('Find Contact updates only the clicked card, enables Approve for Batch, and shows the LinkedIn fallback link', async ({
+  page,
+}) => {
+  const leads = [
+    makeLead({
+      rowIndex: 2,
+      lead_id: 'LEAD-FIND-ONE',
+      status: 'READY_FOR_REVIEW',
+      recruiter_name: '',
+      recruiter_email: '',
+      linkedin_url: '',
+    }),
+    makeLead({
+      rowIndex: 3,
+      lead_id: 'LEAD-FIND-TWO',
+      status: 'READY_FOR_REVIEW',
+      recruiter_name: '',
+      recruiter_email: '',
+      linkedin_url: '',
+    }),
+  ];
+  const { enrichCalls } = await installApiMocks(page, { leads, enrichDelayMs: 600 });
+  await page.goto('/');
+
+  const firstCard = cardFor(page, 'LEAD-FIND-ONE');
+  const secondCard = cardFor(page, 'LEAD-FIND-TWO');
+  const firstFind = firstCard.getByRole('button', { name: 'Find Contact', exact: true });
+  const secondFind = secondCard.getByRole('button', { name: 'Find Contact', exact: true });
+  await expect(firstFind).toBeVisible();
+  await expect(secondFind).toBeEnabled();
+
+  const fallbackLink = firstCard.getByRole('link', { name: /Find on LinkedIn/ });
+  await expect(fallbackLink).toBeVisible();
+  await expect(fallbackLink).toHaveAttribute(
+    'href',
+    `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(
+      '"Acme QA Labs" Recruiter OR "Talent Acquisition" OR QA Manager',
+    )}`,
+  );
+
+  const emailInput = firstCard.locator('input[type="email"]');
+  const linkedInInput = firstCard.getByPlaceholder('https://linkedin.com/in/...');
+  const firstApprove = firstCard.getByRole('button', { name: 'Approve for Batch', exact: true });
+  await expect(firstApprove).toBeDisabled();
+  await expect(emailInput).toHaveValue('');
+  await expect(linkedInInput).toHaveValue('');
+
+  await firstFind.click();
+
+  // While Lead 1's enrichment is in flight, only Lead 1 is busy.
+  await expect(firstCard.getByRole('button', { name: 'Finding...', exact: true })).toBeDisabled();
+  await expect(secondFind).toBeEnabled();
+  await expect(secondCard.getByRole('button', { name: 'Approve for Batch', exact: true })).toBeDisabled();
+  await expect(secondCard.locator('input[type="email"]')).toHaveValue('');
+
+  await expect(emailInput).toHaveValue('priya.sharma@acme.example');
+  await expect(linkedInInput).toHaveValue('https://www.linkedin.com/in/priya-sharma');
+  await expect(firstApprove).toBeEnabled();
+  await expect(page.getByText('Found recruiter email & LinkedIn profile')).toBeVisible();
+  await expect(firstCard.getByRole('link', { name: /Find on LinkedIn/ })).toHaveCount(0);
+  await expect(firstCard.getByRole('button', { name: 'Find Contact', exact: true })).toHaveCount(0);
+
+  // Sibling card is untouched and keeps its own LinkedIn fallback link.
+  await expect(secondCard.locator('input[type="email"]')).toHaveValue('');
+  await expect(secondCard.getByRole('link', { name: /Find on LinkedIn/ })).toBeVisible();
+  await expect(secondFind).toBeEnabled();
+  expect(enrichCalls).toEqual(['/api/leads/2/enrich']);
+});
+
+test('Find Contact shows a clear fallback toast when no public email is found', async ({ page }) => {
+  const leads = [
+    makeLead({
+      rowIndex: 6,
+      lead_id: 'LEAD-NORESULT',
+      status: 'READY_FOR_REVIEW',
+      recruiter_name: '',
+      recruiter_email: '',
+      linkedin_url: '',
+    }),
+  ];
+  const { enrichCalls } = await installApiMocks(page, {
+    leads,
+    enrichResult: { recruiter_name: '', recruiter_email: '', linkedin_url: '', notes: '' },
+  });
+  await page.goto('/');
+
+  const card = cardFor(page, 'LEAD-NORESULT');
+  await card.getByRole('button', { name: 'Find Contact', exact: true }).click();
+  await expect(page.getByText('No public email found — use Search on LinkedIn')).toBeVisible();
+  expect(enrichCalls).toEqual(['/api/leads/6/enrich']);
+  await expect(card.locator('input[type="email"]')).toHaveValue('');
+  await expect(card.getByRole('link', { name: /Find on LinkedIn/ })).toBeVisible();
+  await expect(card.getByRole('button', { name: 'Find Contact', exact: true })).toBeEnabled();
+});
+
+test('Find Contact is hidden for SENT, SENDING, SKIPPED, and NEW leads', async ({ page }) => {
+  const leads = [
+    makeLead({ rowIndex: 20, lead_id: 'LEAD-HIDE-SENT', status: 'SENT', recruiter_email: '', linkedin_url: '' }),
+    makeLead({ rowIndex: 21, lead_id: 'LEAD-HIDE-SENDING', status: 'SENDING', recruiter_email: '', linkedin_url: '' }),
+    makeLead({ rowIndex: 22, lead_id: 'LEAD-HIDE-SKIPPED', status: 'SKIPPED', recruiter_email: '', linkedin_url: '' }),
+    makeLead({ rowIndex: 23, lead_id: 'LEAD-HIDE-NEW', status: 'NEW', recruiter_email: '', linkedin_url: '' }),
+  ];
+  await installApiMocks(page, { leads });
+  await page.goto('/');
+
+  await openTab(page, 'All');
+  for (const leadId of [
+    'LEAD-HIDE-SENT',
+    'LEAD-HIDE-SENDING',
+    'LEAD-HIDE-SKIPPED',
+    'LEAD-HIDE-NEW',
+  ]) {
+    await expect(
+      cardFor(page, leadId).getByRole('button', { name: 'Find Contact', exact: true }),
+    ).toHaveCount(0);
+  }
 });

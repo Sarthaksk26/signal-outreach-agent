@@ -5,9 +5,14 @@ import {
   type CandidateProfile,
   type Lead,
   type LeadFields,
+  type LeadUpdate,
   type NewLeadInput,
 } from '../types.js';
 import { createEmailDomainValidator } from './emailValidator.js';
+import {
+  enrichLeadContact as defaultEnrichLeadContact,
+  type EnrichmentResult,
+} from './enrichmentService.js';
 import {
   generateStructuredJson,
   type ChatMessage,
@@ -224,8 +229,81 @@ export interface OutreachDependencies {
     schema: z.ZodType<T, z.ZodTypeDef, unknown>,
   ) => Promise<LlmJsonResult<T>>;
   validateEmailDomain?: (email: string) => Promise<boolean>;
+  enrichLeadContact?: (lead: Lead) => Promise<EnrichmentResult>;
   profile?: CandidateProfile;
   now?: () => Date;
+}
+
+function needsContactEnrichment(lead: Lead): boolean {
+  return (
+    String(lead.recruiter_email ?? '').trim() === '' ||
+    String(lead.linkedin_url ?? '').trim() === ''
+  );
+}
+
+function emptyEnrichment(): EnrichmentResult {
+  return {
+    recruiter_name: '',
+    recruiter_email: '',
+    linkedin_url: '',
+    suggested_contacts: [],
+    notes: '',
+    sources: [],
+  };
+}
+
+async function safeEnrichLead(
+  enrich: (lead: Lead) => Promise<EnrichmentResult>,
+  lead: Lead,
+): Promise<EnrichmentResult> {
+  try {
+    const result = await enrich(lead);
+    return result ?? emptyEnrichment();
+  } catch {
+    return emptyEnrichment();
+  }
+}
+
+/** Fill only previously-empty contact fields on the working lead. */
+function replaceGenericGreeting(text: string, recruiterName: string): string {
+  const firstName = String(recruiterName ?? '').trim().split(/\s+/)[0] ?? '';
+  if (!firstName) {
+    return text;
+  }
+  return String(text ?? '').replace(
+    /^(\s*)Hi\s+(?:there|Hiring\s+Team)\s*,/i,
+    `$1Hi ${firstName},`,
+  );
+}
+
+function applyEnrichmentToLead(
+  lead: Lead,
+  enrichment: EnrichmentResult,
+  updates: LeadUpdate,
+): boolean {
+  let foundName = false;
+  const newName = String(enrichment.recruiter_name ?? '').trim();
+  const newEmail = String(enrichment.recruiter_email ?? '').trim().toLowerCase();
+  const newLinkedIn = String(enrichment.linkedin_url ?? '').trim();
+  const newNotes = String(enrichment.notes ?? '');
+  if (!lead.recruiter_name.trim() && newName) {
+    lead.recruiter_name = newName;
+    updates.recruiter_name = newName;
+    foundName = true;
+  }
+  if (!lead.recruiter_email.trim() && newEmail) {
+    lead.recruiter_email = newEmail;
+    updates.recruiter_email = newEmail;
+  }
+  if (!lead.linkedin_url.trim() && newLinkedIn) {
+    lead.linkedin_url = newLinkedIn;
+    updates.linkedin_url = newLinkedIn;
+  }
+  if (newNotes.trim() && newNotes !== lead.notes) {
+    lead.notes = newNotes;
+    updates.notes = newNotes;
+  }
+  return foundName;
 }
 
 export interface ProcessedLeadSummary {
@@ -254,6 +332,7 @@ export async function processNewLeads(
 ): Promise<ProcessNewLeadsResult> {
   const sheets = deps.sheetsService ?? getSheetsService();
   const callLlm = deps.callLlm ?? ((messages, schema) => generateStructuredJson(messages, schema));
+  const enrichLead = deps.enrichLeadContact ?? ((lead: Lead) => defaultEnrichLeadContact(lead));
   const profile = deps.profile ?? defaultProfile;
   const now = deps.now ? deps.now() : new Date();
 
@@ -273,19 +352,33 @@ export async function processNewLeads(
   const results: ProcessedLeadSummary[] = [];
 
   for (const lead of pendingLeads) {
+    const workingLead: Lead = { ...lead };
+    const enrichmentUpdates: LeadUpdate = {};
+    let enrichedOnce = false;
+    const existingFitScore = Number(lead.fit_score);
+    if (
+      needsContactEnrichment(workingLead) &&
+      Number.isFinite(existingFitScore) &&
+      existingFitScore >= 4
+    ) {
+      enrichedOnce = true;
+      const enrichment = await safeEnrichLead(enrichLead, workingLead);
+      applyEnrichmentToLead(workingLead, enrichment, enrichmentUpdates);
+    }
+
     const userPrompt = [
       'Score this job lead (fit_score integer 1-5) and draft outreach.',
       'Choose resume_track as "SDET_PLAYWRIGHT" (default for Playwright/QA/SDET) or "AI_QA" (only if AI/LLM evaluation focus).',
       'Return JSON with exact keys: fit_score, resume_track, email_subject, email_body, linkedin_note.',
       '',
-      `Company: ${lead.company}`,
-      `Role: ${lead.role}`,
-      `Location: ${lead.location}`,
-      `Market track: ${lead.market_track}`,
-      `Source: ${lead.source}`,
-      `Recruiter name: ${lead.recruiter_name || 'Unknown'}`,
-      `Job URL: ${lead.job_url}`,
-      `Notes / JD snippet: ${lead.notes}`,
+      `Company: ${workingLead.company}`,
+      `Role: ${workingLead.role}`,
+      `Location: ${workingLead.location}`,
+      `Market track: ${workingLead.market_track}`,
+      `Source: ${workingLead.source}`,
+      `Recruiter name: ${workingLead.recruiter_name || 'Unknown'}`,
+      `Job URL: ${workingLead.job_url}`,
+      `Notes / JD snippet: ${workingLead.notes}`,
     ].join('\n');
 
     const messages: ChatMessage[] = [
@@ -297,8 +390,8 @@ export async function processNewLeads(
       let llmResult = await callLlm(messages, LeadDraftResponseSchema);
       let draft = normalizeDraftForLead(
         llmResult.data,
-        `${lead.job_url}\n${lead.notes}`,
-        lead.recruiter_name,
+        `${workingLead.job_url}\n${workingLead.notes}`,
+        workingLead.recruiter_name,
         profile.name,
       );
       let retried = false;
@@ -310,17 +403,49 @@ export async function processNewLeads(
         llmResult = await callLlm(retryMessages, LeadDraftResponseSchema);
         draft = normalizeDraftForLead(
           llmResult.data,
-          `${lead.job_url}\n${lead.notes}`,
-          lead.recruiter_name,
+          `${workingLead.job_url}\n${workingLead.notes}`,
+          workingLead.recruiter_name,
           profile.name,
         );
         evalResult = evaluateDraft(draft, profile);
+      }
+
+      // High-fit leads missing contact info: enrich before finalizing the draft
+      // so the saved greeting uses the real recruiter name when one is found.
+      if (!enrichedOnce && draft.fit_score >= 4 && needsContactEnrichment(workingLead)) {
+        enrichedOnce = true;
+        const enrichment = await safeEnrichLead(enrichLead, workingLead);
+        const newlyFoundName = applyEnrichmentToLead(workingLead, enrichment, enrichmentUpdates);
+        if (newlyFoundName) {
+          const updatedBody = formatEmailBody(
+            draft.email_body,
+            workingLead.recruiter_name,
+            profile.name,
+          );
+          const updatedNote = replaceGenericGreeting(
+            draft.linkedin_note,
+            workingLead.recruiter_name,
+          );
+          if (updatedBody !== draft.email_body || updatedNote !== draft.linkedin_note) {
+            const candidateDraft = {
+              ...draft,
+              email_body: updatedBody,
+              linkedin_note: updatedNote,
+            };
+            const candidateEval = evaluateDraft(candidateDraft, profile);
+            if (candidateEval.passed) {
+              draft = candidateDraft;
+              evalResult = candidateEval;
+            }
+          }
+        }
       }
 
       if (draft.fit_score < 3) {
         const evalStatus = 'SKIPPED_LOW_FIT';
         const status = 'SKIPPED_LOW_FIT';
         await sheets.updateLeadRow(lead.rowIndex, {
+          ...enrichmentUpdates,
           fit_score: String(draft.fit_score),
           resume_track: draft.resume_track,
           email_subject: draft.email_subject,
@@ -332,7 +457,7 @@ export async function processNewLeads(
         await sheets.logAction({
           lead_id: lead.lead_id,
           channel: 'llm',
-          recipient: lead.recruiter_email,
+          recipient: workingLead.recruiter_email,
           action: `SCORE_LOW_FIT score=${draft.fit_score}`,
           provider_used: `${llmResult.providerUsed}:${llmResult.modelUsed}`,
           error_message: '',
@@ -359,6 +484,7 @@ export async function processNewLeads(
       const status = evalResult.passed ? 'READY_FOR_REVIEW' : 'NEEDS_MANUAL_EDIT';
 
       await sheets.updateLeadRow(lead.rowIndex, {
+        ...enrichmentUpdates,
         fit_score: String(draft.fit_score),
         resume_track: draft.resume_track,
         email_subject: draft.email_subject,
@@ -371,7 +497,7 @@ export async function processNewLeads(
       await sheets.logAction({
         lead_id: lead.lead_id,
         channel: 'llm',
-        recipient: lead.recruiter_email,
+        recipient: workingLead.recruiter_email,
         action: `DRAFT_${status} score=${draft.fit_score} retried=${retried}`,
         provider_used: `${llmResult.providerUsed}:${llmResult.modelUsed}`,
         error_message: evalResult.passed ? '' : evalResult.issues.join('; '),
@@ -400,13 +526,14 @@ export async function processNewLeads(
       const status = 'NEEDS_MANUAL_EDIT';
 
       await sheets.updateLeadRow(lead.rowIndex, {
+        ...enrichmentUpdates,
         eval_status: evalStatus,
         status,
       });
       await sheets.logAction({
         lead_id: lead.lead_id,
         channel: 'llm',
-        recipient: lead.recruiter_email,
+        recipient: workingLead.recruiter_email,
         action: 'DRAFT_ERROR',
         provider_used: 'none',
         error_message: message.slice(0, 400),

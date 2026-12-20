@@ -7,6 +7,11 @@ import { loadCandidateProfile } from './config/profileLoader.js';
 import { getEnv } from './env.js';
 import { createEmailDomainValidator, isValidEmailSyntax } from './services/emailValidator.js';
 import {
+  enrichLeadContact,
+  type EnrichLeadContactFn,
+} from './services/enrichmentService.js';
+import { createLeadsRouter } from './routes/leads.js';
+import {
   draftAndSendFollowup,
   getFollowupsDue,
   type DraftAndSendFollowupResult,
@@ -125,6 +130,8 @@ export interface CreateAppDependencies {
   ingestHiringPostFn?: (input: IngestHiringPostInput) => Promise<IngestHiringPostResult>;
   getFollowupsDueFn?: () => Promise<Lead[]>;
   draftAndSendFollowupFn?: (rowIndex: number) => Promise<DraftAndSendFollowupResult>;
+  enrichLeadContactFn?: EnrichLeadContactFn;
+  enrichLeadContact?: EnrichLeadContactFn;
 }
 
 export function createApp(deps: CreateAppDependencies = {}) {
@@ -136,12 +143,17 @@ export function createApp(deps: CreateAppDependencies = {}) {
   const resolveMailer = () => deps.mailerService ?? getMailerService();
   const resolveScraper = () => deps.runScraper ?? ((opts) => runJobScraper(opts));
   const resolveEmailValidator = () => deps.validateEmailDomain ?? createEmailDomainValidator();
+  const resolveEnrichLeadContact = (): EnrichLeadContactFn =>
+    deps.enrichLeadContactFn ??
+    deps.enrichLeadContact ??
+    ((lead) => enrichLeadContact(lead));
   const resolveProcessNewLeads = () =>
     deps.processNewLeadsFn ??
     ((limit) =>
       processNewLeads(limit, {
         sheetsService: deps.sheetsService,
         validateEmailDomain: deps.validateEmailDomain,
+        enrichLeadContact: resolveEnrichLeadContact(),
       }));
   const resolveIngestHiringPost = () =>
     deps.ingestHiringPostFn ??
@@ -159,6 +171,14 @@ export function createApp(deps: CreateAppDependencies = {}) {
         sheetsService: deps.sheetsService,
         mailerService: deps.mailerService,
       }));
+
+  app.use(
+    '/api/leads',
+    createLeadsRouter({
+      resolveSheets,
+      enrichLeadContactFn: resolveEnrichLeadContact(),
+    }),
+  );
 
   app.get('/api/health', async (_req: Request, res: Response, next: NextFunction) => {
     try {

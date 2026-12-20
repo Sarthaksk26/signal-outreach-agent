@@ -1,4 +1,5 @@
 import type {
+  EnrichLeadResponse,
   HealthResponse,
   Lead,
   MailerStatusResponse,
@@ -60,6 +61,11 @@ export const api = {
     requestJson<PatchLeadResponse>(`/api/leads/${rowIndex}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  enrichLead: (rowIndex: number) =>
+    requestJson<EnrichLeadResponse>(`/api/leads/${rowIndex}/enrich`, {
+      method: 'POST',
     }),
 
   sendOneEmail: (rowIndex: number) =>

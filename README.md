@@ -94,10 +94,13 @@ Required groups:
 - `GEMINI_API_KEY`, optional `GEMINI_MODEL`/`GEMINI_FALLBACK_MODEL`
 - `GROQ_API_KEY`, optional `GROQ_MODEL`
 - optional `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` for Ollama
+- optional `SERPER_API_KEY` / `HUNTER_API_KEY` — not required for contact enrichment. Leave both blank/unset to run with the zero-key DuckDuckGo HTML fallback and website scraping; set them only if you want Serper search or the Hunter.io email fallback
 - `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `TEST_RECIPIENT_EMAIL`
 - `RESUME_SDET_PATH` — path to the resume PDF attached to emails (PDFs under `assets/` are git-ignored)
 
 Never commit `.env`; only `.env.example` is tracked.
+
+Contact enrichment (free, zero-key by default): no `SERPER_API_KEY` or `HUNTER_API_KEY` is needed. With both blank, leads missing `recruiter_email` or `linkedin_url` are enriched from JD notes, public DuckDuckGo HTML X-Ray search, and official company website/careers/contact pages with DNS MX verification (Serper and Hunter.io stay disabled). Use the dashboard `Find Contact` button, `POST /api/leads/:rowIndex/enrich`, or let `processNewLeads` enrich high-fit leads automatically. Existing sheet tabs/columns are unchanged; found backup profiles are appended to `notes` under `Suggested Contacts:`.
 
 ### 3. Add the candidate profile
 
@@ -144,8 +147,8 @@ npm --prefix frontend run build
 npm --prefix frontend run test:e2e
 ```
 
-- Backend tests are hermetic (31 tests across `phase1`/`phase2`/`phase3`); they inject fake Sheets clients, transporters, LLM/fetch, and MX resolvers, and need no `.env`, network, Google credentials, or Ollama.
-- Playwright starts Vite and mocks `**/api/**` (`/api/health`, `/api/leads`, `/api/followups/due`, `/api/mailer/status`, `/api/scrape`, `/api/leads/process`, `/api/metrics/sync`, `PATCH /api/leads/:rowIndex`, send-one, follow-ups, and batch endpoints), then checks the LWD countdown, `DRY RUN: ON` badge, live `X / 280 chars` LinkedIn note counter, button visibility/disabled matrix across tabs, header/batch busy/cap states, the URL-only sniper guard toast, and `PATCH /api/leads/:rowIndex` actions. One-time browser install from `frontend/`: `npx playwright install chromium`.
+- Backend tests are hermetic (47 tests across `phase1`/`phase2`/`phase3`/`enrichment`); they inject fake Sheets clients, transporters, LLM/fetch, and MX resolvers, and need no `.env`, network, Google credentials, or Ollama.
+- Playwright starts Vite and mocks `**/api/**` (`/api/health`, `/api/leads`, `/api/followups/due`, `/api/mailer/status`, `/api/scrape`, `/api/leads/process`, `/api/metrics/sync`, `POST /api/leads/:rowIndex/enrich`, `PATCH /api/leads/:rowIndex`, send-one, follow-ups, and batch endpoints), then checks the LWD countdown, `DRY RUN: ON` badge, live `X / 280 chars` LinkedIn note counter, button visibility/disabled matrix across tabs, header/batch busy/cap states, the URL-only sniper guard toast, `Find Contact` enrichment updates and LinkedIn fallback link, and `PATCH /api/leads/:rowIndex` actions. One-time browser install from `frontend/`: `npx playwright install chromium`.
 - Single backend test: from `backend/`, run `npx vitest run src/__tests__/phase2.test.ts` (add `-t "name"` for one case).
 - Python scraper syntax check: `python -m py_compile scraper/fetch_jobs.py`.
 - `mobile-bot/Code.gs` is standalone Apps Script; deploy it directly in the Sheet, not through Node.

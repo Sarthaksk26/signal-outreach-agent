@@ -103,6 +103,19 @@ export interface PatchLeadResponse {
   mxValid: boolean | null;
 }
 
+export interface EnrichLeadSummary {
+  updatedFields: string[];
+  foundEmail: boolean;
+  foundLinkedIn: boolean;
+  message: string;
+}
+
+export interface EnrichLeadResponse extends EnrichLeadSummary {
+  ok: boolean;
+  lead: Lead;
+  summary?: EnrichLeadSummary;
+}
+
 export interface SendOneResponse {
   ok: boolean;
   result: {

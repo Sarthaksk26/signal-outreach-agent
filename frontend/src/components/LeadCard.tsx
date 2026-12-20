@@ -7,7 +7,16 @@ interface LeadCardProps {
   dryRun: boolean;
   sentToday: number;
   dailyCap: number;
+  busyAction: string | null;
+  onRunAction: (
+    rowIndex: number,
+    label: string,
+    action: () => Promise<void>,
+  ) => Promise<void>;
+  hasSavedEdits: boolean;
+  onMarkSaved: (rowIndex: number) => void;
   onSave: (rowIndex: number, payload: PatchLeadPayload) => Promise<void>;
+  onFindContact: (rowIndex: number) => Promise<void>;
   onSendOne: (rowIndex: number) => Promise<void>;
   onSendFollowup: (rowIndex: number) => Promise<void>;
   onCopyToast: (message: string) => void;
@@ -26,6 +35,7 @@ const SEND_VISIBLE = new Set([
 const MOVE_TO_REVIEW_VISIBLE = new Set(['APPROVED', 'SKIPPED', 'FAILED']);
 const REPLIED_VISIBLE = new Set(['SENT', 'LINKEDIN_SENT', 'INTERVIEW']);
 const SKIP_HIDDEN = new Set(['SENT', 'SENDING', 'SKIPPED', 'INTERVIEW']);
+const FIND_CONTACT_HIDDEN = new Set(['SENT', 'SENDING', 'SKIPPED', 'NEW']);
 
 function isValidEmail(value: string): boolean {
   return EMAIL_REGEX.test(value.trim());
@@ -60,6 +70,11 @@ function buildLinkedInSearchUrl(company: string): string {
   return `https://www.google.com/search?q=${encodeURIComponent(query)}`;
 }
 
+function buildLinkedInPeopleSearchUrl(company: string): string {
+  const query = `"${company.trim()}" Recruiter OR "Talent Acquisition" OR QA Manager`;
+  return `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(query)}`;
+}
+
 function countWords(text: string): number {
   const trimmed = text.trim();
   return trimmed ? trimmed.split(/\s+/).length : 0;
@@ -71,7 +86,12 @@ export function LeadCard({
   dryRun,
   sentToday,
   dailyCap,
+  busyAction,
+  onRunAction,
+  hasSavedEdits,
+  onMarkSaved,
   onSave,
+  onFindContact,
   onSendOne,
   onSendFollowup,
   onCopyToast,
@@ -82,9 +102,7 @@ export function LeadCard({
   const [emailSubject, setEmailSubject] = useState(lead.email_subject);
   const [emailBody, setEmailBody] = useState(lead.email_body);
   const [linkedinNote, setLinkedinNote] = useState(lead.linkedin_note);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [justSaved, setJustSaved] = useState(false);
-  const [hasSavedEdits, setHasSavedEdits] = useState(false);
 
   useEffect(() => {
     setRecruiterName(lead.recruiter_name);
@@ -168,6 +186,10 @@ export function LeadCard({
   const interviewVisible =
     repliedVisible && isReplied && statusUpper !== 'INTERVIEW';
   const skipVisible = !SKIP_HIDDEN.has(statusUpper);
+  const findContactVisible =
+    !FIND_CONTACT_HIDDEN.has(statusUpper) &&
+    (lead.recruiter_email.trim() === '' || lead.linkedin_url.trim() === '');
+  const linkedInFallbackVisible = lead.linkedin_url.trim() === '';
   const followupCount = Number(lead.followup_count || 0) || 0;
   const followupVisible =
     isFollowupTab && statusUpper === 'SENT' && !isReplied && followupCount < 2;
@@ -178,20 +200,17 @@ export function LeadCard({
     null;
 
   async function runAction(label: string, fn: () => Promise<void>) {
-    setBusyAction(label);
     try {
-      await fn();
+      await onRunAction(lead.rowIndex, label, fn);
     } catch {
       // The parent already surfaces a toast for failed actions.
-    } finally {
-      setBusyAction(null);
     }
   }
 
   async function handleSave() {
     await runAction('save', async () => {
       await onSave(lead.rowIndex, draftFields);
-      setHasSavedEdits(true);
+      onMarkSaved(lead.rowIndex);
       setJustSaved(true);
     });
   }
@@ -282,6 +301,17 @@ export function LeadCard({
             onChange={(e) => setLinkedinUrl(e.target.value)}
             placeholder="https://linkedin.com/in/..."
           />
+          {linkedInFallbackVisible && (
+            <a
+              className="lead-link"
+              href={buildLinkedInPeopleSearchUrl(lead.company)}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ marginTop: 4, display: 'inline-block' }}
+            >
+              Find on LinkedIn ↗
+            </a>
+          )}
         </label>
       </div>
 
@@ -349,6 +379,17 @@ export function LeadCard({
       )}
 
       <div className="lead-actions">
+        {findContactVisible && (
+          <button
+            className="btn btn-subtle btn-sm"
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() => runAction('find-contact', () => onFindContact(lead.rowIndex))}
+          >
+            {busyAction === 'find-contact' ? 'Finding...' : 'Find Contact'}
+          </button>
+        )}
+
         <button
           className="btn btn-sm"
           disabled={busyAction !== null || !isDirty}
@@ -409,7 +450,7 @@ export function LeadCard({
               runAction('send', async () => {
                 if (isDirty) {
                   await onSave(lead.rowIndex, draftFields);
-                  setHasSavedEdits(true);
+                  onMarkSaved(lead.rowIndex);
                 }
                 await onSendOne(lead.rowIndex);
               })

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { LeadCard } from './components/LeadCard';
 import type {
@@ -43,6 +43,9 @@ export function App() {
   const [activeTab, setActiveTab] = useState<PipelineTab>('review');
   const [loading, setLoading] = useState(true);
   const [headerBusy, setHeaderBusy] = useState<'scrape' | 'process' | null>(null);
+  const [busyRows, setBusyRows] = useState<Record<number, string>>({});
+  const busyRowsRef = useRef<Record<number, string>>({});
+  const [savedRows, setSavedRows] = useState<Record<number, true>>({});
   const [toast, setToast] = useState<ToastState | null>(null);
 
   // Hiring-Post Sniper
@@ -55,6 +58,28 @@ export function App() {
   const showToast = useCallback((message: string, kind: ToastState['kind'] = 'info') => {
     setToast({ message, kind });
   }, []);
+
+  // Per-row action lock. Keyed by the 1-based sheet rowIndex so one card's
+  // in-flight request can never disable (or double-submit) a sibling card.
+  // The ref is the synchronous source of truth; the state mirror drives render.
+  const runRowAction = useCallback(
+    async (rowIndex: number, label: string, action: () => Promise<void>) => {
+      if (busyRowsRef.current[rowIndex]) {
+        return;
+      }
+      busyRowsRef.current = { ...busyRowsRef.current, [rowIndex]: label };
+      setBusyRows(busyRowsRef.current);
+      try {
+        await action();
+      } finally {
+        const next = { ...busyRowsRef.current };
+        delete next[rowIndex];
+        busyRowsRef.current = next;
+        setBusyRows(next);
+      }
+    },
+    [],
+  );
 
   const refreshAll = useCallback(async () => {
     try {
@@ -148,6 +173,10 @@ export function App() {
   const dailyCap = mailerStatus?.dailyCap ?? (Number.isFinite(parsedCap) ? parsedCap : 20);
   const capReached = dailyCap > 0 && sentToday >= dailyCap;
 
+  const markRowSaved = useCallback((rowIndex: number) => {
+    setSavedRows((prev) => (prev[rowIndex] ? prev : { ...prev, [rowIndex]: true }));
+  }, []);
+
   async function handleScrape() {
     setHeaderBusy('scrape');
     try {
@@ -223,6 +252,33 @@ export function App() {
       }
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Failed to update lead.', 'error');
+      throw error;
+    }
+  }
+
+  async function handleFindContact(rowIndex: number) {
+    try {
+      const res = await api.enrichLead(rowIndex);
+      setLeads((prev) => prev.map((l) => (l.rowIndex === rowIndex ? res.lead : l)));
+      const updatedFields = res.updatedFields ?? res.summary?.updatedFields ?? [];
+      const foundEmail = res.foundEmail ?? res.summary?.foundEmail ?? false;
+      const foundLinkedIn = res.foundLinkedIn ?? res.summary?.foundLinkedIn ?? false;
+      const message =
+        res.message ||
+        res.summary?.message ||
+        (foundEmail && foundLinkedIn
+          ? 'Found recruiter email & LinkedIn profile'
+          : foundEmail
+            ? 'Found recruiter email'
+            : foundLinkedIn
+              ? 'Found LinkedIn profile'
+              : 'No public email found — use Search on LinkedIn');
+      showToast(
+        message,
+        updatedFields.length > 0 || foundEmail || foundLinkedIn ? 'success' : 'info',
+      );
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Contact lookup failed.', 'error');
       throw error;
     }
   }
@@ -471,13 +527,18 @@ export function App() {
         <div className="leads-list">
           {visibleLeads.map((lead) => (
             <LeadCard
-              key={`${lead.rowIndex}-${lead.lead_id}`}
+              key={lead.lead_id || `row-${lead.rowIndex}`}
               lead={lead}
               isFollowupTab={activeTab === 'followups'}
               dryRun={dryRun}
               sentToday={sentToday}
               dailyCap={dailyCap}
+              busyAction={busyRows[lead.rowIndex] ?? null}
+              onRunAction={runRowAction}
+              hasSavedEdits={savedRows[lead.rowIndex] === true}
+              onMarkSaved={markRowSaved}
               onSave={handleSaveLead}
+              onFindContact={handleFindContact}
               onSendOne={handleSendOne}
               onSendFollowup={handleSendFollowup}
               onCopyToast={(msg) => showToast(msg, 'info')}
