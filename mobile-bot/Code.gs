@@ -311,7 +311,7 @@ function getConfigMap_() {
   var sheet = getSheet_(CONFIG_TAB);
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return {};
-  var rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+  var rows = sheet.getRange(2, 1, lastRow - 1, 2).getDisplayValues();
   var config = {};
   for (var i = 0; i < rows.length; i += 1) {
     var key = stringifyCell_(rows[i][0]).trim();
@@ -326,7 +326,10 @@ function getRuntimeConfig_() {
   return {
     dryRun: parseBooleanConfig_(raw['dry_run'], true),
     dailyCap: parsePositiveInt_(raw['daily_email_cap'], DEFAULT_DAILY_EMAIL_CAP),
-    lwdDate: raw['lwd_date'] || DEFAULT_LWD_DATE,
+    lwdDate:
+      normalizeLwdDate_(raw['lwd_date']) ||
+      normalizeLwdDate_(DEFAULT_LWD_DATE) ||
+      DEFAULT_LWD_DATE,
   };
 }
 
@@ -381,8 +384,23 @@ function appendOutreachLog_(entry) {
 // Dates, daily cap counting, email extraction, deduplication
 // ---------------------------------------------------------------------------
 
-function calculateDaysLeftToLwd_(lwdDateIso, now) {
-  var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(lwdDateIso || '').trim());
+function normalizeLwdDate_(value) {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date) {
+    if (isNaN(value.getTime())) return '';
+    return Utilities.formatDate(value, 'Asia/Kolkata', 'yyyy-MM-dd');
+  }
+  var text = String(value).trim();
+  if (!text) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  var parsed = new Date(text);
+  if (isNaN(parsed.getTime())) return '';
+  return Utilities.formatDate(parsed, 'Asia/Kolkata', 'yyyy-MM-dd');
+}
+
+function calculateDaysLeftToLwd_(lwdDateInput, now) {
+  var lwdDateIso = normalizeLwdDate_(lwdDateInput);
+  var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(lwdDateIso);
   if (!match) return null;
   var targetUtc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   var todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
@@ -394,9 +412,13 @@ var MONTH_SHORT_NAMES = [
   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
 ];
 
-function formatLwdParts_(lwdDateIso) {
-  var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(lwdDateIso || '').trim());
-  if (!match) return { short: String(lwdDateIso || ''), long: String(lwdDateIso || '') };
+function formatLwdParts_(lwdDateInput) {
+  var lwdDateIso = normalizeLwdDate_(lwdDateInput);
+  var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(lwdDateIso);
+  if (!match) {
+    var fallback = lwdDateInput instanceof Date ? '' : String(lwdDateInput || '').trim();
+    return { short: fallback, long: fallback };
+  }
   var monthIndex = Number(match[2]) - 1;
   var month = MONTH_SHORT_NAMES[monthIndex] || match[2];
   return {
@@ -1303,6 +1325,21 @@ function doPost(e) {
   try {
     var rawBody = e && e.postData && e.postData.contents ? e.postData.contents : '';
     var update = rawBody ? JSON.parse(rawBody) : {};
+
+    // Deduplicate Telegram retries before doing any work. Cache for 6 hours.
+    if (update && update.update_id !== undefined && update.update_id !== null) {
+      var updateCacheKey = 'tg_upd_' + update.update_id;
+      try {
+        var cache = CacheService.getScriptCache();
+        if (cache.get(updateCacheKey)) {
+          return HtmlService.createHtmlOutput('OK');
+        }
+        cache.put(updateCacheKey, '1', 21600);
+      } catch (cacheErr) {
+        Logger.log('[doPost] Update dedupe cache unavailable: ' + sanitizeError_(cacheErr));
+      }
+    }
+
     var chatId = extractChatIdFromUpdate_(update);
 
     var allowedChatId = '';
@@ -1315,7 +1352,7 @@ function doPost(e) {
     // Security lock: silently return HTTP 200 for any other chat or malformed update.
     if (chatId === null || chatId === undefined || !allowedChatId ||
         String(chatId) !== String(allowedChatId)) {
-      return ContentService.createTextOutput('OK');
+      return HtmlService.createHtmlOutput('OK');
     }
 
     if (update.callback_query) {
@@ -1323,10 +1360,10 @@ function doPost(e) {
     } else if (update.message && typeof update.message.text === 'string') {
       handleMessage_(update.message);
     }
-    return ContentService.createTextOutput('OK');
+    return HtmlService.createHtmlOutput('OK');
   } catch (err) {
     Logger.log('[doPost] ' + sanitizeError_(err));
-    return ContentService.createTextOutput('OK');
+    return HtmlService.createHtmlOutput('OK');
   }
 }
 
@@ -1580,7 +1617,7 @@ function setWebhook(webAppUrl) {
   var result = telegramApi_('setWebhook', {
     url: url,
     allowed_updates: ['message', 'callback_query'],
-    drop_pending_updates: false,
+    drop_pending_updates: true,
   });
   Logger.log('Telegram webhook set successfully.');
   return result;
