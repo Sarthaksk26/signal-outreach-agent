@@ -76,6 +76,64 @@ export function countWords(text: string): number {
   return trimmed.split(/\s+/).length;
 }
 
+export function detectMinimumYearsRequirement(text: string): number | null {
+  const value = String(text || '');
+  const range = /(\d+)\s*(?:-to-|[-–—]|to)\s*(\d+)[\s-]*(?:years?|yrs?)\b/i.exec(value);
+  if (range && range[1]) {
+    return Number(range[1]);
+  }
+  const explicit =
+    /(?:requires?|requiring|minimum|min\.?|at least)\s+(?:of\s+)?(\d+)\s*\+?[\s-]*(?:years?|yrs?)\b/i.exec(
+      value,
+    );
+  if (explicit && explicit[1]) {
+    return Number(explicit[1]);
+  }
+  const plus = /\b(\d+)\s*\+\s*(?:years?|yrs?)\b/i.exec(value);
+  if (plus && plus[1]) {
+    return Number(plus[1]);
+  }
+  const trailing =
+    /(\d+)\s*\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience\s+)?(?:required|minimum|mandatory)\b/i.exec(
+      value,
+    );
+  if (trailing && trailing[1]) {
+    return Number(trailing[1]);
+  }
+  return null;
+}
+
+export function formatEmailBody(
+  body: string,
+  recruiterName: string,
+  candidateName: string = 'Sarthak Kumbhar',
+): string {
+  let text = String(body || '').replace(/\r\n?/g, '\n').trim();
+  const firstRecruiterName = recruiterName.trim().split(/\s+/)[0] || '';
+  const fallbackGreetingName =
+    !firstRecruiterName || /^(hiring|unknown|there)$/i.test(firstRecruiterName)
+      ? 'there'
+      : firstRecruiterName;
+
+  const escapedCandidate = candidateName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const signoffPattern = new RegExp(
+    `\\n*\\s*(?:best(?:\\s+regards)?|thanks|thank you|regards|warm regards|sincerely)[,!.]?\\s*\\n*\\s*(?:sarthak(?:\\s+kumbhar)?|${escapedCandidate})?\\s*$`,
+    'i',
+  );
+
+  text = text
+    .replace(/^(hi|hello|dear)\s+[^,\n]+[,\n]\s*/i, '')
+    .replace(signoffPattern, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!text) {
+    return `Hi ${fallbackGreetingName},\n\nBest,\n${candidateName}`;
+  }
+
+  return `Hi ${fallbackGreetingName},\n\n${text}\n\nBest,\n${candidateName}`;
+}
+
 function isSkillAllowed(skillKey: string, allowedSkills: readonly string[]): boolean {
   const lowerAllowed = allowedSkills.map((s) => s.toLowerCase());
   return lowerAllowed.some((allowed) => {
@@ -135,6 +193,17 @@ export function evaluateDraft(
     issues.push(`linkedin_note is too short (${linkedinNote.length} chars; minimum 30)`);
   } else if (linkedinNote.length > 280) {
     issues.push(`linkedin_note exceeds 280 chars (${linkedinNote.length} chars)`);
+  }
+
+  const normalizedBody = body.replace(/\r\n?/g, '\n');
+  if (!/^(hi|hello|dear)\s+[^,\n]+,\n\s*\n/i.test(normalizedBody)) {
+    issues.push('email_body must start with "Hi <Name>,\\n\\n"');
+  }
+  if (!/\n\s*\n/.test(normalizedBody)) {
+    issues.push('email_body must use blank lines between paragraphs');
+  }
+  if (!normalizedBody.endsWith(`Best,\n${profile.name}`)) {
+    issues.push(`email_body must end with "Best,\\n${profile.name}"`);
   }
 
   // 4. Hallucination / unowned-skill guard

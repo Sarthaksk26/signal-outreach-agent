@@ -43,7 +43,9 @@ Signal Outreach Agent is a **single-database, two-surface** outreach CRM. A loca
 |  - eval_status, status, sent_at                                     - lwd_date                   |
 |  - follow-up count, replied, notes                                                               |
 |                                                                                                  |
-|  Optional Daily_Metrics tab may exist for reporting; backend and bot do not read or write it.    |
+|  Daily_Metrics!A2:G (7 columns): date (IST YYYY-MM-DD), scraped, emails_sent, linkedin_sent,    |
+|  followups_sent, replies (all Leads replied=TRUE), interviews (all Leads status=INTERVIEW).      |
+|  Auto-created when missing; today's row is upserted in place and new days are appended.          |
 +--------------------------------------------------------------------------------------------------+
                                                 ^
                                                 |  Bound script: SpreadsheetApp + DriveApp

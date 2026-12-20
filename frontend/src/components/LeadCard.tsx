@@ -5,10 +5,30 @@ interface LeadCardProps {
   lead: Lead;
   isFollowupTab?: boolean;
   dryRun: boolean;
+  sentToday: number;
+  dailyCap: number;
   onSave: (rowIndex: number, payload: PatchLeadPayload) => Promise<void>;
   onSendOne: (rowIndex: number) => Promise<void>;
   onSendFollowup: (rowIndex: number) => Promise<void>;
   onCopyToast: (message: string) => void;
+}
+
+const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/;
+const APPROVE_VISIBLE = new Set(['READY_FOR_REVIEW', 'NEEDS_MANUAL_EDIT', 'FAILED', 'DRY_RUN_SENT']);
+const SEND_VISIBLE = new Set([
+  'READY_FOR_REVIEW',
+  'APPROVED',
+  'NEEDS_MANUAL_EDIT',
+  'FAILED',
+  'DRY_RUN_SENT',
+  'LINKEDIN_SENT',
+]);
+const MOVE_TO_REVIEW_VISIBLE = new Set(['APPROVED', 'SKIPPED', 'FAILED']);
+const REPLIED_VISIBLE = new Set(['SENT', 'LINKEDIN_SENT', 'INTERVIEW']);
+const SKIP_HIDDEN = new Set(['SENT', 'SENDING', 'SKIPPED', 'INTERVIEW']);
+
+function isValidEmail(value: string): boolean {
+  return EMAIL_REGEX.test(value.trim());
 }
 
 function getEvalPillClass(evalStatus: string): string {
@@ -23,7 +43,7 @@ function getStatusPillClass(status: string): string {
   if (upper === 'SENT' || upper === 'LINKEDIN_SENT' || upper === 'DRY_RUN_SENT') {
     return 'pill pill-green';
   }
-  if (upper === 'APPROVED' || upper === 'READY_FOR_REVIEW') {
+  if (upper === 'APPROVED' || upper === 'READY_FOR_REVIEW' || upper === 'INTERVIEW') {
     return 'pill pill-blue';
   }
   if (upper === 'FAILED' || upper === 'INVALID_EMAIL' || upper === 'NEEDS_MANUAL_EDIT') {
@@ -49,6 +69,8 @@ export function LeadCard({
   lead,
   isFollowupTab = false,
   dryRun,
+  sentToday,
+  dailyCap,
   onSave,
   onSendOne,
   onSendFollowup,
@@ -61,6 +83,8 @@ export function LeadCard({
   const [emailBody, setEmailBody] = useState(lead.email_body);
   const [linkedinNote, setLinkedinNote] = useState(lead.linkedin_note);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [justSaved, setJustSaved] = useState(false);
+  const [hasSavedEdits, setHasSavedEdits] = useState(false);
 
   useEffect(() => {
     setRecruiterName(lead.recruiter_name);
@@ -69,7 +93,23 @@ export function LeadCard({
     setEmailSubject(lead.email_subject);
     setEmailBody(lead.email_body);
     setLinkedinNote(lead.linkedin_note);
-  }, [lead]);
+  }, [
+    lead.rowIndex,
+    lead.recruiter_name,
+    lead.recruiter_email,
+    lead.linkedin_url,
+    lead.email_subject,
+    lead.email_body,
+    lead.linkedin_note,
+  ]);
+
+  useEffect(() => {
+    if (!justSaved) {
+      return;
+    }
+    const timer = window.setTimeout(() => setJustSaved(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [justSaved]);
 
   const draftFields: PatchLeadPayload = {
     recruiter_name: recruiterName,
@@ -88,18 +128,72 @@ export function LeadCard({
     emailBody !== lead.email_body ||
     linkedinNote !== lead.linkedin_note;
 
+  const statusUpper = lead.status.trim().toUpperCase();
   const isReplied = lead.replied.trim().toUpperCase() === 'TRUE';
   const noteLength = linkedinNote.length;
   const bodyWords = countWords(emailBody);
-  const hasEmail = recruiterEmail.trim().length > 0;
+  const hasEmailValue = recruiterEmail.trim().length > 0;
+  const hasValidEmail = isValidEmail(recruiterEmail);
+  const hasContent = emailSubject.trim().length > 0 && emailBody.trim().length > 0;
+  const evalPassed = lead.eval_status.trim().toUpperCase() === 'PASS';
+  const canBypassEval = isDirty || hasSavedEdits;
+  const capReached = dailyCap > 0 && sentToday >= dailyCap;
+
+  const approveVisible = APPROVE_VISIBLE.has(statusUpper);
+  const approveDisabledReason = !hasValidEmail
+    ? hasEmailValue
+      ? 'Enter a valid recruiter email before approving.'
+      : 'Add a recruiter email before approving.'
+    : null;
+
+  const sendVisible = SEND_VISIBLE.has(statusUpper);
+  const sendDisabledReason = !hasValidEmail
+    ? hasEmailValue
+      ? 'Enter a valid recruiter email before sending.'
+      : 'Add a recruiter email before sending.'
+    : !hasContent
+      ? 'Add an email subject and body before sending.'
+      : !(evalPassed || canBypassEval)
+        ? 'Fix the quality-gate issues (edit and save the draft) before sending.'
+        : capReached
+          ? 'Daily email cap reached.'
+          : null;
+
+  const moveToReviewVisible = MOVE_TO_REVIEW_VISIBLE.has(statusUpper);
+  const resetSendingVisible = statusUpper === 'SENDING';
+  const copyNoteVisible = linkedinNote.trim().length > 0 && statusUpper !== 'NEW';
+  const markLinkedInVisible =
+    statusUpper !== 'NEW' && statusUpper !== 'SENT' && statusUpper !== 'LINKEDIN_SENT';
+  const repliedVisible = REPLIED_VISIBLE.has(statusUpper);
+  const interviewVisible =
+    repliedVisible && isReplied && statusUpper !== 'INTERVIEW';
+  const skipVisible = !SKIP_HIDDEN.has(statusUpper);
+  const followupCount = Number(lead.followup_count || 0) || 0;
+  const followupVisible =
+    isFollowupTab && statusUpper === 'SENT' && !isReplied && followupCount < 2;
+
+  const helperHint =
+    (approveVisible && approveDisabledReason) ||
+    (sendVisible && sendDisabledReason) ||
+    null;
 
   async function runAction(label: string, fn: () => Promise<void>) {
     setBusyAction(label);
     try {
       await fn();
+    } catch {
+      // The parent already surfaces a toast for failed actions.
     } finally {
       setBusyAction(null);
     }
+  }
+
+  async function handleSave() {
+    await runAction('save', async () => {
+      await onSave(lead.rowIndex, draftFields);
+      setHasSavedEdits(true);
+      setJustSaved(true);
+    });
   }
 
   async function handleCopyAndOpenLinkedIn() {
@@ -237,12 +331,17 @@ export function LeadCard({
         />
       </label>
 
-      {lead.notes && (
+      {(lead.notes || lead.sent_at) && (
         <div className="lead-notes">
-          <strong>Notes:</strong> {lead.notes}
+          {lead.notes && (
+            <>
+              <strong>Notes:</strong> {lead.notes}
+            </>
+          )}
           {lead.sent_at && (
-            <span style={{ marginLeft: 10 }}>
-              · <strong>Sent:</strong> {lead.sent_at.slice(0, 10)} (Follow-ups:{' '}
+            <span style={lead.notes ? { marginLeft: 10 } : undefined}>
+              {lead.notes ? '· ' : ''}
+              <strong>Sent:</strong> {lead.sent_at.slice(0, 10)} (Follow-ups:{' '}
               {lead.followup_count || '0'})
             </span>
           )}
@@ -253,97 +352,166 @@ export function LeadCard({
         <button
           className="btn btn-sm"
           disabled={busyAction !== null || !isDirty}
-          onClick={() => runAction('save', () => onSave(lead.rowIndex, draftFields))}
+          onClick={handleSave}
         >
-          {busyAction === 'save' ? 'Saving...' : 'Save Edits'}
+          {justSaved ? 'Saved' : busyAction === 'save' ? 'Saving...' : 'Save Edits'}
         </button>
 
-        <button
-          className="btn btn-primary btn-sm"
-          disabled={busyAction !== null}
-          onClick={() =>
-            runAction('approve', () =>
-              onSave(lead.rowIndex, { ...draftFields, status: 'APPROVED' }),
-            )
-          }
-        >
-          {busyAction === 'approve' ? 'Approving...' : 'Approve for Batch'}
-        </button>
-
-        <button
-          className="btn btn-sm"
-          disabled={busyAction !== null || !hasEmail}
-          title={hasEmail ? undefined : 'Add a recruiter email first'}
-          onClick={() =>
-            runAction('send', async () => {
-              if (isDirty) {
-                await onSave(lead.rowIndex, draftFields);
-              }
-              await onSendOne(lead.rowIndex);
-            })
-          }
-        >
-          {busyAction === 'send'
-            ? 'Sending...'
-            : dryRun
-              ? 'Send Email Now (Dry Run)'
-              : 'Send Email Now'}
-        </button>
-
-        {isFollowupTab && (
+        {approveVisible && (
           <button
             className="btn btn-primary btn-sm"
-            disabled={busyAction !== null || !hasEmail}
+            disabled={busyAction !== null || !hasValidEmail}
+            title={approveDisabledReason ?? undefined}
+            onClick={() =>
+              runAction('approve', () =>
+                onSave(lead.rowIndex, { ...draftFields, status: 'APPROVED' }),
+              )
+            }
+          >
+            {busyAction === 'approve' ? 'Approving...' : 'Approve for Batch'}
+          </button>
+        )}
+
+        {moveToReviewVisible && (
+          <button
+            className="btn btn-sm"
+            disabled={busyAction !== null}
+            onClick={() =>
+              runAction('review', () =>
+                onSave(lead.rowIndex, { status: 'READY_FOR_REVIEW' }),
+              )
+            }
+          >
+            {busyAction === 'review' ? 'Moving...' : 'Move to Review'}
+          </button>
+        )}
+
+        {resetSendingVisible && (
+          <button
+            className="btn btn-sm"
+            disabled={busyAction !== null}
+            onClick={() =>
+              runAction('reset-sending', () =>
+                onSave(lead.rowIndex, { status: 'READY_FOR_REVIEW' }),
+              )
+            }
+          >
+            {busyAction === 'reset-sending' ? 'Resetting...' : 'Reset Stuck Sending'}
+          </button>
+        )}
+
+        {sendVisible && (
+          <button
+            className="btn btn-sm"
+            disabled={busyAction !== null || sendDisabledReason !== null}
+            title={sendDisabledReason ?? undefined}
+            onClick={() =>
+              runAction('send', async () => {
+                if (isDirty) {
+                  await onSave(lead.rowIndex, draftFields);
+                  setHasSavedEdits(true);
+                }
+                await onSendOne(lead.rowIndex);
+              })
+            }
+          >
+            {busyAction === 'send'
+              ? 'Sending...'
+              : dryRun
+                ? 'Send Email Now (Dry Run)'
+                : 'Send Email Now'}
+          </button>
+        )}
+
+        {followupVisible && (
+          <button
+            className="btn btn-primary btn-sm"
+            disabled={busyAction !== null || !hasValidEmail || capReached}
+            title={
+              capReached
+                ? 'Daily email cap reached.'
+                : !hasValidEmail
+                  ? 'Add a valid recruiter email first.'
+                  : undefined
+            }
             onClick={() => runAction('followup', () => onSendFollowup(lead.rowIndex))}
           >
             {busyAction === 'followup' ? 'Drafting & Sending...' : 'Send Follow-up'}
           </button>
         )}
 
-        <button
-          className="btn btn-subtle btn-sm"
-          type="button"
-          onClick={handleCopyAndOpenLinkedIn}
-        >
-          Copy Note & Open LinkedIn
-        </button>
+        {copyNoteVisible && (
+          <button
+            className="btn btn-subtle btn-sm"
+            type="button"
+            onClick={handleCopyAndOpenLinkedIn}
+          >
+            Copy Note & Open LinkedIn
+          </button>
+        )}
 
-        <button
-          className="btn btn-subtle btn-sm"
-          disabled={busyAction !== null}
-          onClick={() =>
-            runAction('linkedin-sent', () =>
-              onSave(lead.rowIndex, { ...draftFields, status: 'LINKEDIN_SENT' }),
-            )
-          }
-        >
-          Mark LinkedIn Sent
-        </button>
+        {markLinkedInVisible && (
+          <button
+            className="btn btn-subtle btn-sm"
+            disabled={busyAction !== null}
+            onClick={() =>
+              runAction('linkedin-sent', () =>
+                onSave(lead.rowIndex, { ...draftFields, status: 'LINKEDIN_SENT' }),
+              )
+            }
+          >
+            {busyAction === 'linkedin-sent' ? 'Marking...' : 'Mark LinkedIn Sent'}
+          </button>
+        )}
 
         <div className="spacer" />
 
-        <button
-          className="btn btn-subtle btn-sm"
-          disabled={busyAction !== null}
-          onClick={() =>
-            runAction('replied', () =>
-              onSave(lead.rowIndex, { replied: isReplied ? 'FALSE' : 'TRUE' }),
-            )
-          }
-        >
-          {isReplied ? 'Unmark Replied' : 'Mark Replied'}
-        </button>
+        {repliedVisible && (
+          <button
+            className="btn btn-subtle btn-sm"
+            disabled={busyAction !== null}
+            onClick={() =>
+              runAction('replied', () =>
+                onSave(lead.rowIndex, { replied: isReplied ? 'FALSE' : 'TRUE' }),
+              )
+            }
+          >
+            {busyAction === 'replied'
+              ? 'Updating...'
+              : isReplied
+                ? 'Unmark Replied'
+                : 'Mark Replied'}
+          </button>
+        )}
 
-        <button
-          className="btn btn-danger btn-sm"
-          disabled={busyAction !== null}
-          onClick={() =>
-            runAction('skip', () => onSave(lead.rowIndex, { status: 'SKIPPED' }))
-          }
-        >
-          Skip
-        </button>
+        {interviewVisible && (
+          <button
+            className="btn btn-subtle btn-sm"
+            disabled={busyAction !== null}
+            onClick={() =>
+              runAction('interview', () =>
+                onSave(lead.rowIndex, { status: 'INTERVIEW' }),
+              )
+            }
+          >
+            {busyAction === 'interview' ? 'Updating...' : 'Mark Interview'}
+          </button>
+        )}
+
+        {skipVisible && (
+          <button
+            className="btn btn-danger btn-sm"
+            disabled={busyAction !== null}
+            onClick={() =>
+              runAction('skip', () => onSave(lead.rowIndex, { status: 'SKIPPED' }))
+            }
+          >
+            {busyAction === 'skip' ? 'Skipping...' : 'Skip'}
+          </button>
+        )}
       </div>
+
+      {helperHint && <div className="action-hint">{helperHint}</div>}
     </article>
   );
 }

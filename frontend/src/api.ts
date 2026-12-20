@@ -2,6 +2,7 @@ import type {
   HealthResponse,
   Lead,
   MailerStatusResponse,
+  MetricsSyncResponse,
   PatchLeadPayload,
   PatchLeadResponse,
   ProcessLeadsResponse,
@@ -31,6 +32,11 @@ export const api = {
   getLeads: () => requestJson<{ count: number; leads: Lead[] }>('/api/leads'),
   getFollowupsDue: () => requestJson<{ count: number; leads: Lead[] }>('/api/followups/due'),
   getMailerStatus: () => requestJson<MailerStatusResponse>('/api/mailer/status'),
+
+  syncMetrics: () =>
+    requestJson<MetricsSyncResponse>('/api/metrics/sync', {
+      method: 'POST',
+    }),
 
   scrapeJobs: (limit = 3, hours = 72) =>
     requestJson<ScrapeResponse>('/api/scrape', {

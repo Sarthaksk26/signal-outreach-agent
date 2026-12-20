@@ -6,12 +6,15 @@ import type { sheets_v4 } from 'googleapis';
 import { createEmailDomainValidator, extractDomain } from '../services/emailValidator.js';
 import { loadProfileFromPaths } from '../config/profileLoader.js';
 import {
+  DAILY_METRICS_COLUMNS,
   LEADS_COLUMNS,
   SheetsService,
   deduplicateLeads,
   emptyLeadFields,
   isRetryableSheetsError,
+  leadToRow,
   rowToLead,
+  toIstDateKey,
   withRetry,
 } from '../services/sheetsService.js';
 import { calculateDaysLeftToLwd } from '../server.js';
@@ -223,6 +226,109 @@ describe('SheetsService', () => {
     // Sanity check rowToLead length
     expect(LEADS_COLUMNS).toHaveLength(21);
     expect(rowToLead(row2, 2).lead_id).toBe('LEAD-A');
+  });
+
+  it('syncs Daily_Metrics using IST day boundaries and updates in place or appends', async () => {
+    const now = new Date('2026-12-20T18:45:00.000Z'); // 2026-12-21 00:15 IST
+    expect(toIstDateKey(now)).toBe('2026-12-21');
+    expect(toIstDateKey(new Date('2026-12-20T18:20:00.000Z'))).toBe('2026-12-20');
+
+    const logRow = (
+      timestamp: string,
+      action: string,
+      leadId = 'LEAD-X',
+    ): string[] => [timestamp, leadId, 'test', 'hr@acme.example', action, 'test', ''];
+
+    const leadRows = [
+      leadToRow({
+        ...emptyLeadFields(),
+        lead_id: 'LEAD-1',
+        replied: 'TRUE',
+        status: 'INTERVIEW',
+      }),
+      leadToRow({
+        ...emptyLeadFields(),
+        lead_id: 'LEAD-2',
+        replied: 'true',
+        status: 'SENT',
+      }),
+      leadToRow({
+        ...emptyLeadFields(),
+        lead_id: 'LEAD-3',
+        replied: 'FALSE',
+        status: 'INTERVIEW',
+      }),
+    ];
+
+    const logRows = [
+      // 2026-12-20 23:50 IST -> previous IST day, must be excluded
+      logRow('2026-12-20T18:20:00.000Z', 'EMAIL_SENT', 'OLD'),
+      // 2026-12-21 00:10 IST -> today
+      logRow('2026-12-20T18:40:00.000Z', 'EMAIL_SENT', 'LEAD-1'),
+      logRow('2026-12-20T18:41:00.000Z', 'LINKEDIN_SENT', 'LEAD-2'),
+      logRow('2026-12-20T18:42:00.000Z', 'FOLLOWUP_SENT', 'LEAD-1'),
+      logRow('2026-12-20T18:43:00.000Z', 'SCRAPE_RUN limit=3 hours=72 scraped=4 inserted=2 skipped=0', 'SYSTEM'),
+      logRow('2026-12-20T18:44:00.000Z', 'TELEGRAM_INGEST status=READY_FOR_REVIEW score=4', 'LEAD-4'),
+      logRow('2026-12-20T18:44:30.000Z', 'SNIPER_INGEST status=READY_FOR_REVIEW score=4 retried=false', 'LEAD-5'),
+      logRow('2026-12-20T18:44:45.000Z', 'SNIPER_DUPLICATE_SKIPPED', 'DUPLICATE'),
+    ];
+
+    let metricsRows: string[][] = [['2026-12-21', '9', '9', '9', '9', '9', '9']];
+    const get = vi.fn(async ({ range }: { range: string }) => {
+      if (range.startsWith('Outreach_Log!')) return { data: { values: logRows } };
+      if (range.startsWith('Leads!')) return { data: { values: leadRows } };
+      if (range.startsWith('Daily_Metrics!')) return { data: { values: metricsRows } };
+      throw new Error(`Unexpected range ${range}`);
+    });
+    const update = vi.fn().mockResolvedValue({});
+    const append = vi.fn().mockResolvedValue({});
+    const fakeClient = {
+      spreadsheets: { values: { get, update, append } },
+    } as unknown as sheets_v4.Sheets;
+    const service = new SheetsService({ spreadsheetId: 'sheet-123', sheetsClient: fakeClient });
+
+    const expectedValues = [['2026-12-21', 6, 1, 1, 1, 2, 2]];
+    expect(DAILY_METRICS_COLUMNS).toEqual([
+      'date',
+      'scraped',
+      'emails_sent',
+      'linkedin_sent',
+      'followups_sent',
+      'replies',
+      'interviews',
+    ]);
+
+    const updated = await service.syncDailyMetrics(now);
+    expect(updated).toEqual({
+      date: '2026-12-21',
+      scraped: 6,
+      emails_sent: 1,
+      linkedin_sent: 1,
+      followups_sent: 1,
+      replies: 2,
+      interviews: 2,
+    });
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        spreadsheetId: 'sheet-123',
+        range: 'Daily_Metrics!A2:G2',
+        requestBody: { values: expectedValues },
+      }),
+    );
+    expect(append).not.toHaveBeenCalled();
+
+    update.mockClear();
+    metricsRows = [['2026-12-20', '1', '1', '0', '0', '0', '0']];
+    const appended = await service.syncDailyMetrics(now);
+    expect(appended.date).toBe('2026-12-21');
+    expect(append).toHaveBeenCalledWith(
+      expect.objectContaining({
+        spreadsheetId: 'sheet-123',
+        range: 'Daily_Metrics!A2:G',
+        requestBody: { values: expectedValues },
+      }),
+    );
+    expect(update).not.toHaveBeenCalled();
   });
 });
 

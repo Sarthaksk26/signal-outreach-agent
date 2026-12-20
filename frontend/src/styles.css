@@ -480,6 +480,12 @@ body {
   padding-top: 6px;
 }
 
+.action-hint {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
 .spacer {
   flex: 1;
 }

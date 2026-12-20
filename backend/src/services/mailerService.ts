@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import nodemailer from 'nodemailer';
 import { getEnv } from '../env.js';
 import type { Lead, OutreachLogEntry, SheetConfig } from '../types.js';
+import { isValidEmailSyntax } from './emailValidator.js';
 import { getSheetsService, type SheetsService } from './sheetsService.js';
 
 export const RESUME_ATTACHMENT_FILENAME = 'Sarthak_Kumbhar_QA_Automation_Resume.pdf';
@@ -66,11 +67,15 @@ export interface MailerEnvConfig {
   resumePath?: string;
 }
 
+type MailerSheets = Pick<
+  SheetsService,
+  'getConfig' | 'getAllLeads' | 'updateLeadRow' | 'logAction' | 'getOutreachLog'
+> & {
+  syncDailyMetrics?: (now?: Date) => Promise<unknown>;
+};
+
 export interface MailerServiceOptions {
-  sheetsService?: Pick<
-    SheetsService,
-    'getConfig' | 'getAllLeads' | 'updateLeadRow' | 'logAction' | 'getOutreachLog'
-  >;
+  sheetsService?: MailerSheets;
   transporter?: MailTransporterLike;
   env?: MailerEnvConfig;
   now?: () => Date;
@@ -114,6 +119,14 @@ export function toIstDateKey(date: Date): string {
     month: '2-digit',
     day: '2-digit',
   }).format(date);
+}
+
+export function selectApprovedLeadsForBatch(leads: readonly Lead[]): Lead[] {
+  return leads.filter(
+    (lead) =>
+      lead.status.trim().toUpperCase() === 'APPROVED' &&
+      isValidEmailSyntax(lead.recruiter_email),
+  );
 }
 
 export function countSentToday(
@@ -172,6 +185,8 @@ export class MailerService {
     lastError: null,
   };
   private stopRequested = false;
+  private batchStarting = false;
+  private readonly sendingRowIndexes = new Set<number>();
 
   constructor(options: MailerServiceOptions = {}) {
     this.sheetsOverride = options.sheetsService;
@@ -183,8 +198,21 @@ export class MailerService {
     this.checkResumeExists = options.checkResumeExists ?? ((filePath) => fs.existsSync(filePath));
   }
 
-  private getSheets() {
+  private getSheets(): MailerSheets {
     return this.sheetsOverride ?? getSheetsService();
+  }
+
+  private async syncMetricsSafely(): Promise<void> {
+    const sheets = this.getSheets();
+    if (typeof sheets.syncDailyMetrics !== 'function') {
+      return;
+    }
+    try {
+      await sheets.syncDailyMetrics(this.now());
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('[metrics] Daily_Metrics sync failed after email send:', message);
+    }
   }
 
   private getMailEnv(): MailerEnvConfig {
@@ -269,6 +297,11 @@ export class MailerService {
     if (!originalRecipient) {
       throw new Error(`Lead ${lead.lead_id || lead.rowIndex} has no recruiter_email.`);
     }
+    if (!isValidEmailSyntax(originalRecipient)) {
+      throw new Error(
+        `Lead ${lead.lead_id || lead.rowIndex} has an invalid recruiter_email: ${originalRecipient}`,
+      );
+    }
     if (!params.subject.trim() || !params.body.trim()) {
       throw new Error(`Lead ${lead.lead_id || lead.rowIndex} is missing email subject or body.`);
     }
@@ -308,19 +341,43 @@ export class MailerService {
     const attachments = this.buildAttachment(mailEnv);
     const transporter = this.getTransporter(mailEnv);
 
-    // Idempotency lock: mark SENDING before SMTP handoff.
-    const previousFollowupCount = Number(lead.followup_count || 0) || 0;
-    await sheets.updateLeadRow(lead.rowIndex, { status: 'SENDING' });
+    if (this.sendingRowIndexes.has(lead.rowIndex)) {
+      throw new Error(`Lead ${lead.lead_id || lead.rowIndex} is already being sent.`);
+    }
+    this.sendingRowIndexes.add(lead.rowIndex);
 
     try {
-      const info = await transporter.sendMail({
-        from: mailEnv.gmailUser,
-        to: deliveredTo,
-        subject: finalSubject,
-        text: params.body.trim(),
-        attachments,
-      });
+      // Idempotency lock: mark SENDING before SMTP handoff.
+      const previousFollowupCount = Number(lead.followup_count || 0) || 0;
+      await sheets.updateLeadRow(lead.rowIndex, { status: 'SENDING' });
 
+      let info: { messageId?: string };
+      try {
+        info = await transporter.sendMail({
+          from: mailEnv.gmailUser,
+          to: deliveredTo,
+          subject: finalSubject,
+          text: params.body.trim(),
+          attachments,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await sheets.updateLeadRow(lead.rowIndex, {
+          status: params.isFollowup ? lead.status : 'FAILED',
+          notes: appendNote(lead.notes, `SMTP error: ${message.slice(0, 200)}`),
+        });
+        await sheets.logAction({
+          lead_id: lead.lead_id,
+          channel: 'email',
+          recipient: deliveredTo,
+          action: 'EMAIL_FAILED',
+          provider_used: 'gmail-smtp',
+          error_message: message.slice(0, 400),
+        });
+        throw error;
+      }
+
+      // SMTP accepted the message. Never flip the lead back to FAILED from here on.
       const sentAt = this.now().toISOString();
       if (runtime.dryRun) {
         await sheets.updateLeadRow(lead.rowIndex, {
@@ -329,14 +386,20 @@ export class MailerService {
             ? appendNote(lead.notes, `Follow-up dry run sent to ${deliveredTo} at ${sentAt}`)
             : lead.notes,
         });
-        await sheets.logAction({
-          lead_id: lead.lead_id,
-          channel: 'email',
-          recipient: deliveredTo,
-          action: 'EMAIL_DRY_RUN',
-          provider_used: 'gmail-smtp',
-          error_message: `original_recipient=${originalRecipient}${params.isFollowup ? ' followup=true' : ''}`,
-        });
+        try {
+          await sheets.logAction({
+            lead_id: lead.lead_id,
+            channel: 'email',
+            recipient: deliveredTo,
+            action: 'EMAIL_DRY_RUN',
+            provider_used: 'gmail-smtp',
+            error_message: `original_recipient=${originalRecipient}${params.isFollowup ? ' followup=true' : ''}`,
+          });
+        } catch (logError) {
+          const message = logError instanceof Error ? logError.message : String(logError);
+          console.error('[mailer] Failed to log EMAIL_DRY_RUN after send:', message);
+        }
+        await this.syncMetricsSafely();
 
         return {
           lead_id: lead.lead_id,
@@ -358,14 +421,20 @@ export class MailerService {
           ? String(previousFollowupCount + 1)
           : lead.followup_count || '0',
       });
-      await sheets.logAction({
-        lead_id: lead.lead_id,
-        channel: 'email',
-        recipient: deliveredTo,
-        action: params.isFollowup ? 'FOLLOWUP_SENT' : 'EMAIL_SENT',
-        provider_used: 'gmail-smtp',
-        error_message: '',
-      });
+      try {
+        await sheets.logAction({
+          lead_id: lead.lead_id,
+          channel: 'email',
+          recipient: deliveredTo,
+          action: params.isFollowup ? 'FOLLOWUP_SENT' : 'EMAIL_SENT',
+          provider_used: 'gmail-smtp',
+          error_message: '',
+        });
+      } catch (logError) {
+        const message = logError instanceof Error ? logError.message : String(logError);
+        console.error('[mailer] Failed to log post-send action after send:', message);
+      }
+      await this.syncMetricsSafely();
 
       return {
         lead_id: lead.lead_id,
@@ -377,21 +446,8 @@ export class MailerService {
         subject: finalSubject,
         messageId: info.messageId ?? '',
       };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await sheets.updateLeadRow(lead.rowIndex, {
-        status: params.isFollowup ? lead.status : 'FAILED',
-        notes: appendNote(lead.notes, `SMTP error: ${message.slice(0, 200)}`),
-      });
-      await sheets.logAction({
-        lead_id: lead.lead_id,
-        channel: 'email',
-        recipient: deliveredTo,
-        action: 'EMAIL_FAILED',
-        provider_used: 'gmail-smtp',
-        error_message: message.slice(0, 400),
-      });
-      throw error;
+    } finally {
+      this.sendingRowIndexes.delete(lead.rowIndex);
     }
   }
 
@@ -404,6 +460,10 @@ export class MailerService {
     const lead = leads.find((item) => item.rowIndex === rowIndex);
     if (!lead) {
       throw new Error(`Lead at rowIndex ${rowIndex} not found.`);
+    }
+    const status = lead.status.trim().toUpperCase();
+    if (!['READY_FOR_REVIEW', 'APPROVED', 'NEEDS_MANUAL_EDIT', 'FAILED', 'DRY_RUN_SENT', 'LINKEDIN_SENT'].includes(status)) {
+      throw new Error(`Lead ${lead.lead_id || rowIndex} cannot be sent from status ${status || 'EMPTY'}.`);
     }
 
     return this.dispatchLeadEmail(lead, {
@@ -431,23 +491,36 @@ export class MailerService {
   }
 
   async startBatchSend(): Promise<BatchWorkerState> {
-    if (this.batchState.running) {
+    if (this.batchState.running || this.batchStarting) {
       throw new Error('A batch send is already running.');
     }
+    this.batchStarting = true;
 
-    const sheets = this.getSheets();
-    const [rawConfig, allLeads] = await Promise.all([sheets.getConfig(), sheets.getAllLeads()]);
-    const runtime = parseRuntimeMailConfig(rawConfig);
+    try {
+      const sheets = this.getSheets();
+      const [rawConfig, allLeads] = await Promise.all([sheets.getConfig(), sheets.getAllLeads()]);
+      const runtime = parseRuntimeMailConfig(rawConfig);
 
-    const queue = allLeads.filter(
-      (lead) =>
-        lead.status.trim().toUpperCase() === 'APPROVED' && lead.recruiter_email.trim() !== '',
-    );
+      const queue = selectApprovedLeadsForBatch(allLeads);
 
-    if (queue.length === 0) {
+      if (queue.length === 0) {
+        this.batchState = {
+          running: false,
+          queued: 0,
+          sentInBatch: 0,
+          failedInBatch: 0,
+          currentLeadId: null,
+          dryRun: runtime.dryRun,
+          nextSendAt: null,
+          lastError: null,
+        };
+        return { ...this.batchState };
+      }
+
+      this.stopRequested = false;
       this.batchState = {
-        running: false,
-        queued: 0,
+        running: true,
+        queued: queue.length,
         sentInBatch: 0,
         failedInBatch: 0,
         currentLeadId: null,
@@ -455,23 +528,16 @@ export class MailerService {
         nextSendAt: null,
         lastError: null,
       };
+
+      void this.runBatchLoop(queue, runtime).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.batchState.lastError = message;
+        console.error('[mailer] Batch loop crashed:', message);
+      });
       return { ...this.batchState };
+    } finally {
+      this.batchStarting = false;
     }
-
-    this.stopRequested = false;
-    this.batchState = {
-      running: true,
-      queued: queue.length,
-      sentInBatch: 0,
-      failedInBatch: 0,
-      currentLeadId: null,
-      dryRun: runtime.dryRun,
-      nextSendAt: null,
-      lastError: null,
-    };
-
-    void this.runBatchLoop(queue, runtime);
-    return { ...this.batchState };
   }
 
   private async runBatchLoop(queue: Lead[], runtime: RuntimeMailConfig): Promise<void> {
@@ -488,6 +554,18 @@ export class MailerService {
           continue;
         }
 
+        // Re-read the row before sending so edits/skips made after queueing are respected.
+        const latestLeads = await sheets.getAllLeads();
+        const latest = latestLeads.find((item) => item.rowIndex === lead.rowIndex);
+        if (
+          !latest ||
+          latest.status.trim().toUpperCase() !== 'APPROVED' ||
+          !isValidEmailSyntax(latest.recruiter_email)
+        ) {
+          this.batchState.queued = Math.max(0, queue.length - (i + 1));
+          continue;
+        }
+
         // Re-check live daily cap before every send when live.
         if (!runtime.dryRun) {
           const logs = await sheets.getOutreachLog();
@@ -498,13 +576,13 @@ export class MailerService {
           }
         }
 
-        this.batchState.currentLeadId = lead.lead_id;
+        this.batchState.currentLeadId = latest.lead_id;
         this.batchState.nextSendAt = null;
 
         try {
-          await this.dispatchLeadEmail(lead, {
-            subject: lead.email_subject,
-            body: lead.email_body,
+          await this.dispatchLeadEmail(latest, {
+            subject: latest.email_subject,
+            body: latest.email_body,
             isFollowup: false,
             runtimeConfig: runtime,
           });
@@ -522,6 +600,9 @@ export class MailerService {
           await this.sleep(delayMs);
         }
       }
+    } catch (error) {
+      this.batchState.lastError = error instanceof Error ? error.message : String(error);
+      console.error('[mailer] Batch loop error:', this.batchState.lastError);
     } finally {
       this.batchState.running = false;
       this.batchState.currentLeadId = null;

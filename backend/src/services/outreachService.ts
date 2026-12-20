@@ -13,8 +13,18 @@ import {
   type ChatMessage,
   type LlmJsonResult,
 } from './llmRouter.js';
-import { evaluateDraft, type QualityGateResult } from './qualityGate.js';
-import { buildLeadFields, getSheetsService, type SheetsService } from './sheetsService.js';
+import {
+  detectMinimumYearsRequirement,
+  evaluateDraft,
+  formatEmailBody,
+  type QualityGateResult,
+} from './qualityGate.js';
+import {
+  buildLeadFields,
+  getSheetsService,
+  toIstDateKey,
+  type SheetsService,
+} from './sheetsService.js';
 
 const defaultProfile: CandidateProfile = loadCandidateProfile();
 
@@ -77,6 +87,41 @@ export function extractEmailFromText(text: string): string {
   return '';
 }
 
+export const SNIPER_POST_TEXT_REQUIRED_MESSAGE =
+  "Please paste the actual job post text (not just the LinkedIn link) so the AI doesn't guess company/role details.";
+
+const URL_IN_TEXT = /\b(?:https?:\/\/|www\.)[^\s]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/[^\s]*/gi;
+
+export function extractNonUrlPostText(rawPost: string): string {
+  return String(rawPost || '')
+    .replace(URL_IN_TEXT, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s|:;,.!?()<>-]+|[\s|:;,.!?()<>-]+$/g, '')
+    .trim();
+}
+
+export function validateHiringPostText(rawPost: string): string | null {
+  return extractNonUrlPostText(rawPost).length < 15 ? SNIPER_POST_TEXT_REQUIRED_MESSAGE : null;
+}
+
+export function normalizeDraftForLead<
+  T extends { fit_score: number; email_body: string },
+>(
+  draft: T,
+  sourceText: string,
+  recruiterName: string,
+  candidateName: string,
+): T {
+  const minimumYears = detectMinimumYearsRequirement(sourceText);
+  const cappedFit =
+    minimumYears !== null && minimumYears >= 5 && draft.fit_score > 2 ? 2 : draft.fit_score;
+  return {
+    ...draft,
+    fit_score: cappedFit,
+    email_body: formatEmailBody(draft.email_body, recruiterName, candidateName),
+  };
+}
+
 export function calculateDaysLeftToLwd(lwdDateIso: string, now: Date = new Date()): number | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(lwdDateIso.trim());
   if (!match) {
@@ -86,7 +131,8 @@ export function calculateDaysLeftToLwd(lwdDateIso: string, now: Date = new Date(
   const month = Number(match[2]);
   const day = Number(match[3]);
   const targetUtc = Date.UTC(year, month - 1, day);
-  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const [todayYear, todayMonth, todayDay] = toIstDateKey(now).split('-').map(Number);
+  const todayUtc = Date.UTC(todayYear ?? 1970, (todayMonth ?? 1) - 1, todayDay ?? 1);
   const diffMs = targetUtc - todayUtc;
   return Math.max(0, Math.ceil(diffMs / 86_400_000));
 }
@@ -110,8 +156,10 @@ function buildSystemPrompt(profile: CandidateProfile, noticeLine: string): strin
     '- Plain text only (no HTML, no bullet spam, no emojis).',
     '- NEVER claim "2 years of Playwright automation experience" or similar duration inflation.',
     '- Frame experience accurately and truthfully: 2+ years of manual/release QA testing Instagram across Android, iOS, web, and VR-Oculus, plus a hands-on Playwright + TypeScript E2E/API automation framework (POM, storage-state auth, custom fixtures, GitHub Actions CI) and live Dockerized full-stack experience (vivahvedh.com).',
+    '- If the job description or job URL clearly requires 5+ years of minimum experience, set fit_score to 2 or lower (candidate has ~2.5 years).',
     '- email_subject: recruiter-scannable, under 80 chars, following the pattern: "<Role> — Serving Notice (LWD Jan 25) | Sarthak Kumbhar". Shorten <Role> if needed to stay under 80 chars.',
     '- email_body: 40-89 words (strictly under 90 words, max 100), direct and peer-to-peer.',
+    '- Format email_body exactly as: "Hi <Name>,\\n\\n<body>\\n\\nBest,\\nSarthak Kumbhar". Use blank lines between paragraphs; never return a single wall of text.',
     '- linkedin_note: 60-260 characters (strictly <= 280 chars).',
     '- Include at least one concrete proof point from the profile (Playwright, Instagram, vivahvedh, TypeScript, Docker, or ISTQB).',
     `- Include availability naturally: "${noticeLine}".`,
@@ -146,11 +194,31 @@ function buildCorrectionMessages(
   ];
 }
 
+type OutreachSheets = Pick<
+  SheetsService,
+  'getConfig' | 'getAllLeads' | 'appendLeads' | 'updateLeadRow' | 'logAction'
+> & {
+  syncDailyMetrics?: (now?: Date) => Promise<unknown>;
+};
+
+async function syncMetricsSafely(
+  sheets: OutreachSheets,
+  now: Date,
+  context: string,
+): Promise<void> {
+  if (typeof sheets.syncDailyMetrics !== 'function') {
+    return;
+  }
+  try {
+    await sheets.syncDailyMetrics(now);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[metrics] Daily_Metrics sync failed after ${context}:`, message);
+  }
+}
+
 export interface OutreachDependencies {
-  sheetsService?: Pick<
-    SheetsService,
-    'getConfig' | 'getAllLeads' | 'appendLeads' | 'updateLeadRow' | 'logAction'
-  >;
+  sheetsService?: OutreachSheets;
   callLlm?: <T>(
     messages: ChatMessage[],
     schema: z.ZodType<T, z.ZodTypeDef, unknown>,
@@ -227,8 +295,27 @@ export async function processNewLeads(
 
     try {
       let llmResult = await callLlm(messages, LeadDraftResponseSchema);
-      let draft = llmResult.data;
+      let draft = normalizeDraftForLead(
+        llmResult.data,
+        `${lead.job_url}\n${lead.notes}`,
+        lead.recruiter_name,
+        profile.name,
+      );
       let retried = false;
+
+      let evalResult = evaluateDraft(draft, profile);
+      if (draft.fit_score >= 3 && !evalResult.passed) {
+        retried = true;
+        const retryMessages = buildCorrectionMessages(messages, draft, evalResult.issues);
+        llmResult = await callLlm(retryMessages, LeadDraftResponseSchema);
+        draft = normalizeDraftForLead(
+          llmResult.data,
+          `${lead.job_url}\n${lead.notes}`,
+          lead.recruiter_name,
+          profile.name,
+        );
+        evalResult = evaluateDraft(draft, profile);
+      }
 
       if (draft.fit_score < 3) {
         const evalStatus = 'SKIPPED_LOW_FIT';
@@ -264,15 +351,6 @@ export async function processNewLeads(
           retried,
         });
         continue;
-      }
-
-      let evalResult = evaluateDraft(draft, profile);
-      if (!evalResult.passed) {
-        retried = true;
-        const retryMessages = buildCorrectionMessages(messages, draft, evalResult.issues);
-        llmResult = await callLlm(retryMessages, LeadDraftResponseSchema);
-        draft = llmResult.data;
-        evalResult = evaluateDraft(draft, profile);
       }
 
       const evalStatus = evalResult.passed
@@ -377,6 +455,10 @@ export async function ingestHiringPost(
   input: IngestHiringPostInput,
   deps: OutreachDependencies = {},
 ): Promise<IngestHiringPostResult> {
+  const postTextError = validateHiringPostText(input.rawPost);
+  if (postTextError) {
+    throw new Error(postTextError);
+  }
   const sheets = deps.sheetsService ?? getSheetsService();
   const callLlm = deps.callLlm ?? ((messages, schema) => generateStructuredJson(messages, schema));
   const validateEmail = deps.validateEmailDomain ?? createEmailDomainValidator();
@@ -415,7 +497,12 @@ export async function ingestHiringPost(
   ];
 
   let llmResult = await callLlm(messages, HiringPostParseResponseSchema);
-  let parsed = llmResult.data;
+  let parsed = normalizeDraftForLead(
+    llmResult.data,
+    `${input.rawPost}\n${input.linkedinUrl || ''}`,
+    llmResult.data.recruiter_name,
+    profile.name,
+  );
   let retried = false;
 
   let evalResult = evaluateDraft(parsed, profile);
@@ -424,7 +511,12 @@ export async function ingestHiringPost(
     const retryMessages = buildCorrectionMessages(messages, parsed, evalResult.issues);
     const retryResult = await callLlm(retryMessages, HiringPostParseResponseSchema);
     llmResult = retryResult;
-    parsed = retryResult.data;
+    parsed = normalizeDraftForLead(
+      retryResult.data,
+      `${input.rawPost}\n${input.linkedinUrl || ''}`,
+      retryResult.data.recruiter_name,
+      profile.name,
+    );
     evalResult = evaluateDraft(parsed, profile);
   }
 
@@ -494,6 +586,7 @@ export async function ingestHiringPost(
     provider_used: `${llmResult.providerUsed}:${llmResult.modelUsed}`,
     error_message: emailInvalidNote || (evalResult.passed ? '' : evalResult.issues.join('; ')),
   });
+  await syncMetricsSafely(sheets, now, 'sniper ingest');
 
   return {
     lead: createdLead,

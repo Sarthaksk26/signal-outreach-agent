@@ -66,6 +66,16 @@ export interface OutreachLogEntry {
   error_message: string;
 }
 
+export interface DailyMetrics {
+  date: string;
+  scraped: number;
+  emails_sent: number;
+  linkedin_sent: number;
+  followups_sent: number;
+  replies: number;
+  interviews: number;
+}
+
 export type SheetConfig = Record<string, string>;
 
 export interface AppendLeadsResult {

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { loadCandidateProfile } from '../config/profileLoader.js';
 import type { CandidateProfile, Lead } from '../types.js';
+import { isValidEmailSyntax } from './emailValidator.js';
 import { generateStructuredJson, type ChatMessage, type LlmJsonResult } from './llmRouter.js';
 import { getMailerService, type MailerService, type SendOneResult } from './mailerService.js';
 import { calculateDaysLeftToLwd } from './outreachService.js';
@@ -26,7 +27,7 @@ export function isLeadDueForFollowup(lead: Lead, now: Date = new Date()): boolea
   if (lead.replied.trim().toUpperCase() === 'TRUE') {
     return false;
   }
-  if (!lead.recruiter_email.trim()) {
+  if (!isValidEmailSyntax(lead.recruiter_email)) {
     return false;
   }
   const followupCount = Number(lead.followup_count || 0);
@@ -111,8 +112,8 @@ export async function draftAndSendFollowup(
   if (!lead) {
     throw new Error(`Lead at rowIndex ${rowIndex} not found.`);
   }
-  if (!lead.recruiter_email.trim()) {
-    throw new Error(`Lead ${lead.lead_id} has no recruiter_email.`);
+  if (!isValidEmailSyntax(lead.recruiter_email)) {
+    throw new Error(`Lead ${lead.lead_id} has no valid recruiter_email.`);
   }
   if (lead.replied.trim().toUpperCase() === 'TRUE') {
     throw new Error(`Lead ${lead.lead_id} is already marked replied.`);
@@ -120,6 +121,9 @@ export async function draftAndSendFollowup(
   const followupCount = Number(lead.followup_count || 0) || 0;
   if (followupCount >= FOLLOWUP_MAX_COUNT) {
     throw new Error(`Lead ${lead.lead_id} has already received ${FOLLOWUP_MAX_COUNT} follow-ups.`);
+  }
+  if (!isLeadDueForFollowup(lead, now)) {
+    throw new Error(`Lead ${lead.lead_id} is not eligible for a follow-up yet.`);
   }
 
   const lwdDate = config['lwd_date'] || profile.lwd_date;

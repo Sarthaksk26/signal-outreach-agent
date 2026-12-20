@@ -3,6 +3,7 @@ import { google, type sheets_v4 } from 'googleapis';
 import { getEnv } from '../env.js';
 import type {
   AppendLeadsResult,
+  DailyMetrics,
   Lead,
   LeadFields,
   LeadUpdate,
@@ -16,6 +17,7 @@ export const SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 export const LEADS_TAB = 'Leads';
 export const OUTREACH_LOG_TAB = 'Outreach_Log';
 export const CONFIG_TAB = 'Config';
+export const DAILY_METRICS_TAB = 'Daily_Metrics';
 
 export const LEADS_COLUMNS: readonly (keyof LeadFields)[] = [
   'lead_id',
@@ -49,6 +51,16 @@ export const OUTREACH_LOG_COLUMNS: readonly (keyof OutreachLogEntry)[] = [
   'action',
   'provider_used',
   'error_message',
+] as const;
+
+export const DAILY_METRICS_COLUMNS: readonly (keyof DailyMetrics)[] = [
+  'date',
+  'scraped',
+  'emails_sent',
+  'linkedin_sent',
+  'followups_sent',
+  'replies',
+  'interviews',
 ] as const;
 
 const RETRY_BASE_DELAYS_MS = [1000, 2000, 4000] as const;
@@ -149,6 +161,96 @@ export function normalizeUrl(value: string): string {
     return '';
   }
   return trimmed.replace(/\/+$/, '').toLowerCase();
+}
+
+export function toIstDateKey(date: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+export function parseScrapedCount(action: string): number {
+  const scraped = /\bscraped=(\d+)\b/i.exec(action);
+  if (scraped && scraped[1]) {
+    const parsed = Number(scraped[1]);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  const inserted = /\binserted=(\d+)\b/i.exec(action);
+  if (inserted && inserted[1]) {
+    const parsed = Number(inserted[1]);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 1;
+}
+
+export function parseInsertedCount(action: string): number {
+  const match = /\binserted=(\d+)\b/i.exec(action);
+  if (!match || !match[1]) {
+    return 0;
+  }
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function computeDailyMetrics(
+  logs: readonly Required<OutreachLogEntry>[],
+  leads: readonly Lead[],
+  now: Date = new Date(),
+): DailyMetrics {
+  const todayKey = toIstDateKey(now);
+  const metrics: DailyMetrics = {
+    date: todayKey,
+    scraped: 0,
+    emails_sent: 0,
+    linkedin_sent: 0,
+    followups_sent: 0,
+    replies: 0,
+    interviews: 0,
+  };
+
+  for (const entry of logs) {
+    const parsedDate = new Date(entry.timestamp);
+    if (Number.isNaN(parsedDate.getTime()) || toIstDateKey(parsedDate) !== todayKey) {
+      continue;
+    }
+    const action = entry.action.trim().toUpperCase();
+    if (action === 'EMAIL_SENT') {
+      metrics.emails_sent += 1;
+    } else if (action === 'LINKEDIN_SENT') {
+      metrics.linkedin_sent += 1;
+    } else if (action === 'FOLLOWUP_SENT') {
+      metrics.followups_sent += 1;
+    }
+    if (action.startsWith('SCRAPE_RUN')) {
+      metrics.scraped += parseScrapedCount(entry.action);
+    } else if (action.startsWith('SNIPER_INGEST') || action.startsWith('TELEGRAM_INGEST')) {
+      metrics.scraped += 1;
+    }
+  }
+
+  // Snapshot definitions chosen for Daily_Metrics:
+  // replies = all leads currently marked replied; interviews = all leads currently INTERVIEW.
+  metrics.replies = leads.filter((lead) => lead.replied.trim().toUpperCase() === 'TRUE').length;
+  metrics.interviews = leads.filter(
+    (lead) => lead.status.trim().toUpperCase() === 'INTERVIEW',
+  ).length;
+
+  return metrics;
+}
+
+function normalizeMetricsDate(value: unknown): string {
+  const text = toCellString(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    return text;
+  }
+  if (!text) {
+    return '';
+  }
+  const parsed = new Date(text);
+  return Number.isNaN(parsed.getTime()) ? text : toIstDateKey(parsed);
 }
 
 function toCellString(value: unknown): string {
@@ -287,6 +389,7 @@ export class SheetsService {
   private readonly spreadsheetId: string;
   private readonly keyFile: string | undefined;
   private sheetsClient: sheets_v4.Sheets | null;
+  private metricsSyncQueue: Promise<void> = Promise.resolve();
 
   constructor(options: SheetsServiceOptions = {}) {
     if (options.sheetsClient && options.spreadsheetId) {
@@ -484,6 +587,95 @@ export class SheetsService {
         requestBody: { values: [row] },
       }),
     );
+  }
+
+  async syncDailyMetrics(now: Date = new Date()): Promise<DailyMetrics> {
+    // Serialize read-modify-write upserts so concurrent hooks cannot append duplicate day rows.
+    let releaseQueue!: () => void;
+    const previous = this.metricsSyncQueue;
+    this.metricsSyncQueue = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    await previous;
+    try {
+      return await this.syncDailyMetricsUnlocked(now);
+    } finally {
+      releaseQueue();
+    }
+  }
+
+  private async getDailyMetricsRows(sheets: sheets_v4.Sheets): Promise<unknown[][]> {
+    try {
+      const response = await withRetry(() =>
+        sheets.spreadsheets.values.get({
+          spreadsheetId: this.spreadsheetId,
+          range: `${DAILY_METRICS_TAB}!A2:G`,
+        }),
+      );
+      return response.data.values ?? [];
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const missingTab =
+        getHttpStatus(error) === 400 && /Unable to parse range|not found/i.test(message);
+      if (!missingTab) {
+        throw error;
+      }
+      await withRetry(() =>
+        sheets.spreadsheets.batchUpdate({
+          spreadsheetId: this.spreadsheetId,
+          requestBody: {
+            requests: [{ addSheet: { properties: { title: DAILY_METRICS_TAB } } }],
+          },
+        }),
+      );
+      await withRetry(() =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId: this.spreadsheetId,
+          range: `${DAILY_METRICS_TAB}!A1:G1`,
+          valueInputOption: 'RAW',
+          requestBody: { values: [DAILY_METRICS_COLUMNS.map((column) => String(column))] },
+        }),
+      );
+      return [];
+    }
+  }
+
+  private async syncDailyMetricsUnlocked(now: Date): Promise<DailyMetrics> {
+    const sheets = this.getClient();
+    const [logs, leads, rows] = await Promise.all([
+      this.getOutreachLog(),
+      this.getAllLeads(),
+      this.getDailyMetricsRows(sheets),
+    ]);
+    const metrics = computeDailyMetrics(logs, leads, now);
+    const existingIndex = rows.findIndex(
+      (row) => normalizeMetricsDate(row[0]) === metrics.date,
+    );
+    const values = DAILY_METRICS_COLUMNS.map((column) => metrics[column]);
+
+    if (existingIndex >= 0) {
+      const rowIndex = existingIndex + 2;
+      await withRetry(() =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId: this.spreadsheetId,
+          range: `${DAILY_METRICS_TAB}!A${rowIndex}:G${rowIndex}`,
+          valueInputOption: 'RAW',
+          requestBody: { values: [values] },
+        }),
+      );
+    } else {
+      await withRetry(() =>
+        sheets.spreadsheets.values.append({
+          spreadsheetId: this.spreadsheetId,
+          range: `${DAILY_METRICS_TAB}!A2:G`,
+          valueInputOption: 'RAW',
+          insertDataOption: 'INSERT_ROWS',
+          requestBody: { values: [values] },
+        }),
+      );
+    }
+
+    return metrics;
   }
 }
 

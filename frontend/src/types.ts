@@ -29,6 +29,21 @@ export interface HealthResponse {
   daysLeftToLwd: number | null;
 }
 
+export interface DailyMetrics {
+  date: string;
+  scraped: number;
+  emails_sent: number;
+  linkedin_sent: number;
+  followups_sent: number;
+  replies: number;
+  interviews: number;
+}
+
+export interface MetricsSyncResponse {
+  ok: boolean;
+  metrics: DailyMetrics;
+}
+
 export interface MailerStatusResponse {
   ok: boolean;
   running: boolean;

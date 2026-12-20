@@ -5,7 +5,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { z } from 'zod';
 import { loadCandidateProfile } from './config/profileLoader.js';
 import { getEnv } from './env.js';
-import { createEmailDomainValidator } from './services/emailValidator.js';
+import { createEmailDomainValidator, isValidEmailSyntax } from './services/emailValidator.js';
 import {
   draftAndSendFollowup,
   getFollowupsDue,
@@ -16,6 +16,7 @@ import {
   calculateDaysLeftToLwd,
   ingestHiringPost,
   processNewLeads,
+  validateHiringPostText,
   type IngestHiringPostInput,
   type IngestHiringPostResult,
   type ProcessNewLeadsResult,
@@ -42,7 +43,7 @@ const ProcessLeadsRequestSchema = z
   .default({});
 
 const SniperParseRequestSchema = z.object({
-  rawPost: z.string().trim().min(15, 'rawPost must be at least 15 characters'),
+  rawPost: z.string().trim().min(1, 'rawPost is required'),
   linkedinUrl: z
     .string()
     .trim()
@@ -90,11 +91,30 @@ function parseRowIndexParam(raw: string | string[] | undefined): number | null {
   return num;
 }
 
+type AppSheetsService = Pick<
+  SheetsService,
+  'getConfig' | 'getAllLeads' | 'appendLeads' | 'updateLeadRow' | 'logAction' | 'getOutreachLog'
+> & {
+  syncDailyMetrics?: (now?: Date) => Promise<unknown>;
+};
+
+async function syncMetricsSafely(
+  sheets: AppSheetsService,
+  context: string,
+): Promise<void> {
+  if (typeof sheets.syncDailyMetrics !== 'function') {
+    return;
+  }
+  try {
+    await sheets.syncDailyMetrics(new Date());
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[metrics] Daily_Metrics sync failed after ${context}:`, message);
+  }
+}
+
 export interface CreateAppDependencies {
-  sheetsService?: Pick<
-    SheetsService,
-    'getConfig' | 'getAllLeads' | 'appendLeads' | 'updateLeadRow' | 'logAction' | 'getOutreachLog'
-  >;
+  sheetsService?: AppSheetsService;
   mailerService?: Pick<
     MailerService,
     'sendOne' | 'sendFollowupEmail' | 'startBatchSend' | 'stopBatchSend' | 'getStatus'
@@ -232,6 +252,7 @@ export function createApp(deps: CreateAppDependencies = {}) {
         provider_used: 'python-jobspy',
         error_message: allWarnings.slice(0, 5).join(' | '),
       });
+      await syncMetricsSafely(sheets, 'scrape');
 
       res.json({
         scrapedCount: jobs.length,
@@ -288,10 +309,30 @@ export function createApp(deps: CreateAppDependencies = {}) {
       return;
     }
 
+    const postTextError = validateHiringPostText(parsedBody.data.rawPost);
+    if (postTextError) {
+      res.status(400).json({ ok: false, error: postTextError });
+      return;
+    }
+
     try {
       const runSniper = resolveIngestHiringPost();
       const result = await runSniper(parsedBody.data);
       res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/metrics/sync', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const sheets = resolveSheets();
+      if (typeof sheets.syncDailyMetrics !== 'function') {
+        res.status(501).json({ ok: false, error: 'Daily_Metrics sync is not available.' });
+        return;
+      }
+      const metrics = await sheets.syncDailyMetrics(new Date());
+      res.json({ ok: true, metrics });
     } catch (error) {
       next(error);
     }
@@ -317,7 +358,44 @@ export function createApp(deps: CreateAppDependencies = {}) {
     try {
       const sheets = resolveSheets();
       const validateEmail = resolveEmailValidator();
-      const updates = parsedBody.data;
+      const updates = { ...parsedBody.data };
+      const allLeads = await sheets.getAllLeads();
+      const currentLead = allLeads.find((lead) => lead.rowIndex === rowIndex);
+      if (!currentLead) {
+        res.status(404).json({ ok: false, error: `Lead at rowIndex ${rowIndex} not found.` });
+        return;
+      }
+
+      const currentStatus = currentLead.status.trim().toUpperCase();
+      const requestedStatus = (updates.status ?? '').trim().toUpperCase();
+      if (updates.status !== undefined) {
+        updates.status = requestedStatus;
+      }
+
+      const nextEmail =
+        updates.recruiter_email !== undefined
+          ? updates.recruiter_email.trim()
+          : currentLead.recruiter_email.trim();
+      if (
+        requestedStatus === 'APPROVED' &&
+        (nextEmail === '' || !isValidEmailSyntax(nextEmail))
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: 'Cannot approve a lead without a valid recruiter email.',
+        });
+        return;
+      }
+
+      let linkedInTransition = false;
+      if (requestedStatus === 'LINKEDIN_SENT') {
+        if (currentStatus === 'SENT') {
+          // Never downgrade a sent email lead to LinkedIn-only status.
+          delete updates.status;
+        } else if (currentStatus !== 'LINKEDIN_SENT') {
+          linkedInTransition = true;
+        }
+      }
 
       let mxValid: boolean | null = null;
       if (updates.recruiter_email !== undefined && updates.recruiter_email.trim() !== '') {
@@ -325,6 +403,25 @@ export function createApp(deps: CreateAppDependencies = {}) {
       }
 
       const lead = await sheets.updateLeadRow(rowIndex, updates);
+
+      if (linkedInTransition) {
+        await sheets.logAction({
+          lead_id: lead.lead_id,
+          channel: 'linkedin',
+          recipient: lead.recruiter_email,
+          action: 'LINKEDIN_SENT',
+          provider_used: 'manual',
+          error_message: '',
+        });
+      }
+
+      const repliedChanged =
+        updates.replied !== undefined &&
+        updates.replied.trim().toUpperCase() !== currentLead.replied.trim().toUpperCase();
+      if (linkedInTransition || repliedChanged || requestedStatus === 'INTERVIEW') {
+        await syncMetricsSafely(sheets, 'lead update');
+      }
+
       res.json({ ok: true, lead, mxValid });
     } catch (error) {
       next(error);

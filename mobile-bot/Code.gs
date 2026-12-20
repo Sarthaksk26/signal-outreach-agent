@@ -44,6 +44,7 @@ var MAIL_PROVIDER = 'google-apps-script-mail';
 var LEADS_TAB = 'Leads';
 var OUTREACH_LOG_TAB = 'Outreach_Log';
 var CONFIG_TAB = 'Config';
+var DAILY_METRICS_TAB = 'Daily_Metrics';
 
 // Must stay in sync with backend/src/services/sheetsService.ts (Leads!A2:U).
 var LEADS_COLUMNS = [
@@ -78,6 +79,16 @@ var OUTREACH_LOG_COLUMNS = [
   'action',
   'provider_used',
   'error_message',
+];
+
+var DAILY_METRICS_COLUMNS = [
+  'date',
+  'scraped',
+  'emails_sent',
+  'linkedin_sent',
+  'followups_sent',
+  'replies',
+  'interviews',
 ];
 
 var REQUIRED_SCRIPT_PROPERTIES = [
@@ -380,6 +391,113 @@ function appendOutreachLog_(entry) {
   getSheet_(OUTREACH_LOG_TAB).appendRow(row);
 }
 
+function parseScrapedCount_(action) {
+  var scraped = /\bscraped=(\d+)\b/i.exec(String(action || ''));
+  if (scraped && scraped[1]) {
+    var scrapedNum = Number(scraped[1]);
+    return isFinite(scrapedNum) ? scrapedNum : 0;
+  }
+  var inserted = /\binserted=(\d+)\b/i.exec(String(action || ''));
+  if (inserted && inserted[1]) {
+    var insertedNum = Number(inserted[1]);
+    return isFinite(insertedNum) ? insertedNum : 0;
+  }
+  return 1;
+}
+
+function normalizeMetricsDate_(value) {
+  if (value instanceof Date) {
+    return isNaN(value.getTime()) ? '' : getIstDateKey_(value);
+  }
+  var text = cleanString_(value);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  if (!text) return '';
+  var parsed = parseTimestamp_(text);
+  return parsed ? getIstDateKey_(parsed) : text;
+}
+
+function computeDailyMetrics_(logs, leads, now) {
+  var todayKey = getIstDateKey_(now || new Date());
+  var metrics = {
+    date: todayKey,
+    scraped: 0,
+    emails_sent: 0,
+    linkedin_sent: 0,
+    followups_sent: 0,
+    replies: 0,
+    interviews: 0,
+  };
+  for (var i = 0; i < logs.length; i += 1) {
+    var entry = logs[i];
+    var parsed = parseTimestamp_(entry.timestamp);
+    if (!parsed || getIstDateKey_(parsed) !== todayKey) continue;
+    var action = String(entry.action || '').trim().toUpperCase();
+    if (action === 'EMAIL_SENT') {
+      metrics.emails_sent += 1;
+    } else if (action === 'LINKEDIN_SENT') {
+      metrics.linkedin_sent += 1;
+    } else if (action === 'FOLLOWUP_SENT') {
+      metrics.followups_sent += 1;
+    }
+    if (action.indexOf('SCRAPE_RUN') === 0) {
+      metrics.scraped += parseScrapedCount_(entry.action);
+    } else if (action.indexOf('TELEGRAM_INGEST') === 0 || action.indexOf('SNIPER_INGEST') === 0) {
+      metrics.scraped += 1;
+    }
+  }
+  for (var j = 0; j < leads.length; j += 1) {
+    var lead = leads[j];
+    if (String(lead.replied || '').trim().toUpperCase() === 'TRUE') metrics.replies += 1;
+    if (String(lead.status || '').trim().toUpperCase() === 'INTERVIEW') metrics.interviews += 1;
+  }
+  return metrics;
+}
+
+function getOrCreateDailyMetricsSheet_() {
+  var spreadsheet = getSpreadsheet_();
+  var sheet = spreadsheet.getSheetByName(DAILY_METRICS_TAB);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(DAILY_METRICS_TAB);
+    sheet.getRange(1, 1, 1, DAILY_METRICS_COLUMNS.length).setValues([DAILY_METRICS_COLUMNS]);
+  }
+  return sheet;
+}
+
+function syncDailyMetrics(now) {
+  var syncDate = now instanceof Date ? now : new Date();
+  var sheet = getOrCreateDailyMetricsSheet_();
+  var metrics = computeDailyMetrics_(getOutreachLog_(), getAllLeads_(), syncDate);
+  var lastRow = sheet.getLastRow();
+  var existingRow = -1;
+  if (lastRow >= 2) {
+    var dateValues = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < dateValues.length; i += 1) {
+      if (normalizeMetricsDate_(dateValues[i][0]) === metrics.date) {
+        existingRow = i + 2;
+        break;
+      }
+    }
+  }
+  var values = DAILY_METRICS_COLUMNS.map(function (column) {
+    return column === 'date' ? safeSheetValue_(metrics[column]) : metrics[column];
+  });
+  if (existingRow !== -1) {
+    sheet.getRange(existingRow, 1, 1, values.length).setValues([values]);
+  } else {
+    sheet.appendRow(values);
+  }
+  return metrics;
+}
+
+function syncDailyMetricsSafely_(now) {
+  try {
+    return syncDailyMetrics(now);
+  } catch (err) {
+    Logger.log('[metrics] Daily_Metrics sync failed: ' + sanitizeError_(err));
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Dates, daily cap counting, email extraction, deduplication
 // ---------------------------------------------------------------------------
@@ -403,7 +521,8 @@ function calculateDaysLeftToLwd_(lwdDateInput, now) {
   var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(lwdDateIso);
   if (!match) return null;
   var targetUtc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  var todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  var todayParts = getIstDateKey_(now).split('-');
+  var todayUtc = Date.UTC(Number(todayParts[0]), Number(todayParts[1]) - 1, Number(todayParts[2]));
   return Math.max(0, Math.ceil((targetUtc - todayUtc) / 86400000));
 }
 
@@ -454,7 +573,8 @@ function countEmailsSentToday_(now) {
   var entries = getOutreachLog_();
   var count = 0;
   for (var i = 0; i < entries.length; i += 1) {
-    if (entries[i].action.trim().toUpperCase() !== 'EMAIL_SENT') continue;
+    var action = entries[i].action.trim().toUpperCase();
+    if (action !== 'EMAIL_SENT' && action !== 'FOLLOWUP_SENT') continue;
     var parsed = parseTimestamp_(entries[i].timestamp);
     if (parsed && getIstDateKey_(parsed) === todayKey) count += 1;
   }
@@ -597,6 +717,64 @@ function findClichesAndPlaceholders_(text) {
   return issues;
 }
 
+function detectMinimumYearsRequirement_(text) {
+  var value = String(text || '');
+  var range = /(\d+)\s*(?:-to-|[-–—]|to)\s*(\d+)[\s-]*(?:years?|yrs?)\b/i.exec(value);
+  if (range && range[1]) return Number(range[1]);
+  var explicit =
+    /(?:requires?|requiring|minimum|min\.?|at least)\s+(?:of\s+)?(\d+)\s*\+?[\s-]*(?:years?|yrs?)\b/i.exec(
+      value
+    );
+  if (explicit && explicit[1]) return Number(explicit[1]);
+  var plus = /\b(\d+)\s*\+\s*(?:years?|yrs?)\b/i.exec(value);
+  if (plus && plus[1]) return Number(plus[1]);
+  var trailing =
+    /(\d+)\s*\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience\s+)?(?:required|minimum|mandatory)\b/i.exec(
+      value
+    );
+  if (trailing && trailing[1]) return Number(trailing[1]);
+  return null;
+}
+
+function formatEmailBody_(body, recruiterName, candidateName) {
+  var candidate = candidateName || CANDIDATE_PROFILE.name;
+  var escapedCandidate = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  var signoffPattern = new RegExp(
+    '\\n*\\s*(?:best(?:\\s+regards)?|thanks|thank you|regards|warm regards|sincerely)[,!.]?\\s*\\n*\\s*(?:sarthak(?:\\s+kumbhar)?|' +
+      escapedCandidate +
+      ')?\\s*$',
+    'i'
+  );
+  var text = String(body || '').replace(/\r\n?/g, '\n').trim();
+  var firstRecruiterName = String(recruiterName || '').trim().split(/\s+/)[0] || '';
+  var greetingName =
+    !firstRecruiterName || /^(hiring|unknown|there)$/i.test(firstRecruiterName)
+      ? 'there'
+      : firstRecruiterName;
+  text = text
+    .replace(/^(hi|hello|dear)\s+[^,\n]+[,\n]\s*/i, '')
+    .replace(signoffPattern, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!text) {
+    return 'Hi ' + greetingName + ',\n\nBest,\n' + candidate;
+  }
+  return 'Hi ' + greetingName + ',\n\n' + text + '\n\nBest,\n' + candidate;
+}
+
+function normalizeDraftForSource_(draft, sourceText, recruiterName) {
+  var minimumYears = detectMinimumYearsRequirement_(sourceText);
+  var next = {};
+  for (var key in draft) {
+    if (Object.prototype.hasOwnProperty.call(draft, key)) next[key] = draft[key];
+  }
+  if (minimumYears !== null && minimumYears >= 5 && next.fit_score > 2) {
+    next.fit_score = 2;
+  }
+  next.email_body = formatEmailBody_(next.email_body, recruiterName, CANDIDATE_PROFILE.name);
+  return next;
+}
+
 function evaluateDraft_(draft, profile) {
   var issues = [];
   var subject = String(draft.email_subject || '').trim();
@@ -624,6 +802,18 @@ function evaluateDraft_(draft, profile) {
     issues.push('linkedin_note is too short (' + linkedinNote.length + ' chars; minimum 30)');
   } else if (linkedinNote.length > 280) {
     issues.push('linkedin_note exceeds 280 chars (' + linkedinNote.length + ' chars)');
+  }
+
+  var normalizedBody = body.replace(/\r\n?/g, '\n');
+  if (!/^(hi|hello|dear)\s+[^,\n]+,\n\s*\n/i.test(normalizedBody)) {
+    issues.push('email_body must start with "Hi <Name>,\\n\\n"');
+  }
+  if (!/\n\s*\n/.test(normalizedBody)) {
+    issues.push('email_body must use blank lines between paragraphs');
+  }
+  var expectedSignoff = 'Best,\n' + profile.name;
+  if (normalizedBody.slice(-expectedSignoff.length) !== expectedSignoff) {
+    issues.push('email_body must end with "Best,\\n' + profile.name + '"');
   }
 
   UNOWNED_SKILL_PATTERNS.forEach(function (item) {
@@ -662,7 +852,9 @@ function buildSystemPrompt_(noticeLine, lwdDateIso) {
     '- NEVER claim "2 years of Playwright automation experience" or inflate durations.',
     '- Frame experience truthfully: 2+ years of manual/release QA testing Instagram across Android, iOS, web, and VR-Oculus is SEPARATE from hands-on Playwright + TypeScript E2E/API automation (Page Object Model, storage-state auth, custom fixtures, GitHub Actions CI) and live Dockerized full-stack experience (vivahvedh.com).',
     '- email_subject: recruiter-scannable, under 80 chars, pattern: "<Role> — Serving Notice (LWD ' + lwdParts.short + ') | Sarthak Kumbhar".',
+    '- If the job description or post clearly requires 5+ years of minimum experience, set fit_score to 2 or lower (candidate has ~2.5 years).',
     '- email_body: 40-89 words (strictly under 90 words, max 100), direct and peer-to-peer.',
+    '- Format email_body exactly as: "Hi <Name>,\\n\\n<body>\\n\\nBest,\\nSarthak Kumbhar". Use blank lines between paragraphs; never return a single wall of text.',
     '- linkedin_note: 60-260 characters (strictly <= 280 chars).',
     '- Include at least one concrete proof point from the profile (Playwright, Instagram, vivahvedh, TypeScript, Docker, or ISTQB).',
     '- Include availability naturally: "' + noticeLine + '".',
@@ -851,7 +1043,8 @@ function draftHiringPost_(rawPost, runtimeConfig) {
     }
     try {
       var content = callChatCompletion_(tier.endpoint, tier.apiKey, tier.modelUsed, messages);
-      var draft = normalizeDraft_(extractJsonFromText_(content));
+      var rawDraft = normalizeDraft_(extractJsonFromText_(content));
+      var draft = normalizeDraftForSource_(rawDraft, rawPost, rawDraft.recruiter_name);
       var gate = evaluateDraft_(draft, CANDIDATE_PROFILE);
       var candidate = {
         data: draft,
@@ -998,10 +1191,31 @@ function formatLeadMessage_(lead, heading) {
   ].join('\n');
 }
 
-function isSentOrLockedStatus_(status) {
-  var upper = String(status || '').trim().toUpperCase();
-  return upper === 'SENDING' || upper === 'SENT' || upper === 'DRY_RUN_SENT' || upper === 'LINKEDIN_SENT';
-}
+var APPROVE_ALLOWED_STATUSES_ = {
+  READY_FOR_REVIEW: true,
+  NEEDS_MANUAL_EDIT: true,
+  FAILED: true,
+  DRY_RUN_SENT: true,
+};
+
+var SEND_ALLOWED_STATUSES_ = {
+  READY_FOR_REVIEW: true,
+  APPROVED: true,
+  NEEDS_MANUAL_EDIT: true,
+  FAILED: true,
+  DRY_RUN_SENT: true,
+  LINKEDIN_SENT: true,
+};
+
+var SKIP_BLOCKED_STATUSES_ = {
+  SENT: true,
+  SENDING: true,
+  SKIPPED: true,
+  INTERVIEW: true,
+};
+
+var NO_EMAIL_EXTRACTED_MESSAGE_ =
+  'No recruiter email was extracted for this lead. Add a valid email in the Leads sheet before approving or sending.';
 
 // ---------------------------------------------------------------------------
 // Telegram command handlers
@@ -1018,7 +1232,7 @@ function handleStatusCommand_(chatId) {
   for (var i = 0; i < leads.length; i += 1) {
     var status = String(leads[i].status || '').trim().toUpperCase();
     if (status === 'READY_FOR_REVIEW') readyCount += 1;
-    if (status === 'APPROVED') approvedCount += 1;
+    if (status === 'APPROVED' && isValidEmailFormat_(leads[i].recruiter_email)) approvedCount += 1;
   }
   var lines = [
     'Signal Outreach status',
@@ -1059,7 +1273,29 @@ function handleNextCommand_(chatId) {
 // Hiring-post ingestion (Telegram message -> LLM -> quality gate -> Sheets)
 // ---------------------------------------------------------------------------
 
+var SNIPER_POST_TEXT_REQUIRED_MESSAGE =
+  "Please paste the actual job post text (not just the LinkedIn link) so the AI doesn't guess company/role details.";
+
+var URL_IN_TEXT = /\b(?:https?:\/\/|www\.)[^\s]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/[^\s]*/gi;
+
+function extractNonUrlPostText_(rawPost) {
+  return String(rawPost || '')
+    .replace(URL_IN_TEXT, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s|:;,.!?()<>-]+|[\s|:;,.!?()<>-]+$/g, '')
+    .trim();
+}
+
+function validateHiringPostText_(rawPost) {
+  return extractNonUrlPostText_(rawPost).length < 15 ? SNIPER_POST_TEXT_REQUIRED_MESSAGE : null;
+}
+
 function handleHiringPost_(chatId, rawPost) {
+  var postTextError = validateHiringPostText_(rawPost);
+  if (postTextError) {
+    sendTelegramMessage_(chatId, postTextError);
+    return;
+  }
   var runtimeConfig = getRuntimeConfig_();
   var drafted = draftHiringPost_(rawPost, runtimeConfig);
   var draft = drafted.data;
@@ -1150,6 +1386,7 @@ function handleHiringPost_(chatId, rawPost) {
     provider_used: drafted.providerUsed + ':' + drafted.modelUsed,
     error_message: emailInvalidNote || (gate.passed ? '' : gate.issues.join('; ')),
   });
+  syncDailyMetricsSafely_(new Date());
 
   var savedLead = { rowIndex: rowIndex };
   for (var i = 0; i < LEADS_COLUMNS.length; i += 1) {
@@ -1197,9 +1434,28 @@ function handleCallbackQuery_(callbackQuery) {
     var currentStatus = String(lead.status || '').trim().toUpperCase();
 
     if (action === 'approve') {
-      if (isSentOrLockedStatus_(currentStatus)) {
+      if (currentStatus === 'SENT' || currentStatus === 'SENDING' || currentStatus === 'LINKEDIN_SENT') {
         answerCallbackQuery_(callbackId, 'Lead is already ' + currentStatus + '.');
         editMessageText_(chatId, messageId, 'Row #' + rowIndex + ' is already ' + currentStatus + ': ' + label);
+        return;
+      }
+      if (!isValidEmailFormat_(lead.recruiter_email)) {
+        answerCallbackQuery_(callbackId, NO_EMAIL_EXTRACTED_MESSAGE_, true);
+        editMessageText_(
+          chatId,
+          messageId,
+          'Cannot approve row #' + rowIndex + ': ' + NO_EMAIL_EXTRACTED_MESSAGE_ +
+            '\nStatus kept as ' + (currentStatus || 'READY_FOR_REVIEW') + ': ' + label
+        );
+        return;
+      }
+      if (!APPROVE_ALLOWED_STATUSES_[currentStatus]) {
+        answerCallbackQuery_(callbackId, 'Lead cannot be approved from status ' + (currentStatus || 'EMPTY') + '.');
+        editMessageText_(
+          chatId,
+          messageId,
+          'Row #' + rowIndex + ' cannot be approved from status ' + (currentStatus || 'EMPTY') + ': ' + label
+        );
         return;
       }
       updateLeadRow_(rowIndex, { status: 'APPROVED' });
@@ -1213,7 +1469,7 @@ function handleCallbackQuery_(callbackQuery) {
     }
 
     if (action === 'skip') {
-      if (isSentOrLockedStatus_(currentStatus)) {
+      if (SKIP_BLOCKED_STATUSES_[currentStatus]) {
         answerCallbackQuery_(callbackId, 'Lead is already ' + currentStatus + '.');
         editMessageText_(chatId, messageId, 'Row #' + rowIndex + ' is already ' + currentStatus + ': ' + label);
         return;
@@ -1225,9 +1481,28 @@ function handleCallbackQuery_(callbackQuery) {
     }
 
     // action === 'send'
-    if (isSentOrLockedStatus_(currentStatus)) {
+    if (currentStatus === 'SENT' || currentStatus === 'SENDING') {
       answerCallbackQuery_(callbackId, 'Lead is already ' + currentStatus + '.');
       editMessageText_(chatId, messageId, 'Row #' + rowIndex + ' is already ' + currentStatus + ': ' + label);
+      return;
+    }
+    if (!SEND_ALLOWED_STATUSES_[currentStatus]) {
+      answerCallbackQuery_(callbackId, 'Lead cannot be sent from status ' + (currentStatus || 'EMPTY') + '.');
+      editMessageText_(
+        chatId,
+        messageId,
+        'Row #' + rowIndex + ' cannot be sent from status ' + (currentStatus || 'EMPTY') + ': ' + label
+      );
+      return;
+    }
+    if (!isValidEmailFormat_(lead.recruiter_email)) {
+      answerCallbackQuery_(callbackId, NO_EMAIL_EXTRACTED_MESSAGE_, true);
+      editMessageText_(
+        chatId,
+        messageId,
+        'Cannot send row #' + rowIndex + ': ' + NO_EMAIL_EXTRACTED_MESSAGE_ +
+          '\nStatus kept as ' + (currentStatus || 'READY_FOR_REVIEW') + ': ' + label
+      );
       return;
     }
     try {
@@ -1291,7 +1566,7 @@ function handleMessage_(message) {
   }
 
   if (rawText.length < 15) {
-    sendTelegramMessage_(chatId, 'Paste the full LinkedIn hiring post text (at least 15 characters), or use /next, /status, /help.');
+    sendTelegramMessage_(chatId, SNIPER_POST_TEXT_REQUIRED_MESSAGE);
     return;
   }
 
@@ -1389,7 +1664,7 @@ function findNextApprovedLead_() {
   for (var i = 0; i < leads.length; i += 1) {
     var lead = leads[i];
     if (String(lead.status || '').trim().toUpperCase() === 'APPROVED' &&
-        String(lead.recruiter_email || '').trim() !== '') {
+        isValidEmailFormat_(lead.recruiter_email)) {
       return lead;
     }
   }
@@ -1406,7 +1681,14 @@ function sendEmailForRowInternal_(rowIndex, now, runtimeConfigOverride) {
   var runtimeConfig = runtimeConfigOverride || getRuntimeConfig_();
   var originalRecipient = String(lead.recruiter_email || '').trim();
   if (!originalRecipient) {
-    throw new Error('Lead ' + (lead.lead_id || rowIndex) + ' has no recruiter_email.');
+    throw new Error(
+      'Lead ' + (lead.lead_id || rowIndex) + ' has no recruiter_email. ' + NO_EMAIL_EXTRACTED_MESSAGE_
+    );
+  }
+  if (!isValidEmailFormat_(originalRecipient)) {
+    throw new Error(
+      'Lead ' + (lead.lead_id || rowIndex) + ' has an invalid recruiter_email: ' + originalRecipient
+    );
   }
   var subject = String(lead.email_subject || '').trim();
   var body = String(lead.email_body || '').trim();
@@ -1417,8 +1699,10 @@ function sendEmailForRowInternal_(rowIndex, now, runtimeConfigOverride) {
   if (currentStatus === 'SENDING') {
     throw new Error('Lead ' + (lead.lead_id || rowIndex) + ' is already SENDING.');
   }
-  if (currentStatus === 'SENT' || currentStatus === 'DRY_RUN_SENT' || currentStatus === 'LINKEDIN_SENT') {
-    throw new Error('Lead ' + (lead.lead_id || rowIndex) + ' is already ' + currentStatus + '.');
+  if (!SEND_ALLOWED_STATUSES_[currentStatus]) {
+    throw new Error(
+      'Lead ' + (lead.lead_id || rowIndex) + ' cannot be sent from status ' + (currentStatus || 'EMPTY') + '.'
+    );
   }
 
   var sentToday = countEmailsSentToday_(now);
@@ -1460,42 +1744,6 @@ function sendEmailForRowInternal_(rowIndex, now, runtimeConfigOverride) {
       body: body,
       attachments: [attachmentBlob],
     });
-
-    var sentAt = now.toISOString();
-    if (runtimeConfig.dryRun) {
-      updateLeadRow_(rowIndex, { status: 'DRY_RUN_SENT' });
-      appendOutreachLog_({
-        lead_id: lead.lead_id,
-        channel: 'email',
-        recipient: deliveredTo,
-        action: 'EMAIL_DRY_RUN',
-        provider_used: MAIL_PROVIDER,
-        error_message: 'original_recipient=' + originalRecipient,
-      });
-    } else {
-      updateLeadRow_(rowIndex, { status: 'SENT', sent_at: sentAt });
-      appendOutreachLog_({
-        lead_id: lead.lead_id,
-        channel: 'email',
-        recipient: deliveredTo,
-        action: 'EMAIL_SENT',
-        provider_used: MAIL_PROVIDER,
-        error_message: '',
-      });
-    }
-
-    return {
-      ok: true,
-      rowIndex: rowIndex,
-      leadId: lead.lead_id || '',
-      company: lead.company || 'Unknown Company',
-      role: lead.role || 'QA / SDET',
-      dryRun: runtimeConfig.dryRun,
-      status: runtimeConfig.dryRun ? 'DRY_RUN_SENT' : 'SENT',
-      deliveredTo: deliveredTo,
-      originalRecipient: originalRecipient,
-      subject: finalSubject,
-    };
   } catch (sendErr) {
     var message = sanitizeError_(sendErr);
     try {
@@ -1520,6 +1768,57 @@ function sendEmailForRowInternal_(rowIndex, now, runtimeConfigOverride) {
     }
     throw new Error('Send failed: ' + message);
   }
+
+  // MailApp accepted the message. Never mark the row FAILED from post-send bookkeeping.
+  var sentAt = now.toISOString();
+  var finalStatus = runtimeConfig.dryRun ? 'DRY_RUN_SENT' : 'SENT';
+  try {
+    if (runtimeConfig.dryRun) {
+      updateLeadRow_(rowIndex, { status: 'DRY_RUN_SENT' });
+      appendOutreachLog_({
+        lead_id: lead.lead_id,
+        channel: 'email',
+        recipient: deliveredTo,
+        action: 'EMAIL_DRY_RUN',
+        provider_used: MAIL_PROVIDER,
+        error_message: 'original_recipient=' + originalRecipient,
+      });
+    } else {
+      updateLeadRow_(rowIndex, { status: 'SENT', sent_at: sentAt });
+      appendOutreachLog_({
+        lead_id: lead.lead_id,
+        channel: 'email',
+        recipient: deliveredTo,
+        action: 'EMAIL_SENT',
+        provider_used: MAIL_PROVIDER,
+        error_message: '',
+      });
+    }
+  } catch (bookkeepingErr) {
+    Logger.log('[sender] Post-send bookkeeping failed: ' + sanitizeError_(bookkeepingErr));
+    try {
+      updateLeadRow_(
+        rowIndex,
+        runtimeConfig.dryRun ? { status: 'DRY_RUN_SENT' } : { status: 'SENT', sent_at: sentAt }
+      );
+    } catch (retryErr) {
+      Logger.log('[sender] Failed to finalize status ' + finalStatus + ': ' + sanitizeError_(retryErr));
+    }
+  }
+  syncDailyMetricsSafely_(now || new Date());
+
+  return {
+    ok: true,
+    rowIndex: rowIndex,
+    leadId: lead.lead_id || '',
+    company: lead.company || 'Unknown Company',
+    role: lead.role || 'QA / SDET',
+    dryRun: runtimeConfig.dryRun,
+    status: finalStatus,
+    deliveredTo: deliveredTo,
+    originalRecipient: originalRecipient,
+    subject: finalSubject,
+  };
 }
 
 /**
@@ -1653,6 +1952,23 @@ function checkSetup() {
     [LEADS_TAB, OUTREACH_LOG_TAB, CONFIG_TAB].forEach(function (tab) {
       record(!!spreadsheet.getSheetByName(tab), 'Sheet tab "' + tab + '" exists');
     });
+
+    var metricsSheet = spreadsheet.getSheetByName(DAILY_METRICS_TAB);
+    if (!metricsSheet) {
+      lines.push('INFO Sheet tab "' + DAILY_METRICS_TAB + '" will be created automatically on first sync');
+    } else {
+      record(true, 'Sheet tab "' + DAILY_METRICS_TAB + '" exists');
+      var metricsHeader = metricsSheet
+        .getRange(1, 1, 1, DAILY_METRICS_COLUMNS.length)
+        .getValues()[0]
+        .map(stringifyCell_);
+      record(
+        metricsHeader.every(function (value, index) {
+          return value.trim() === DAILY_METRICS_COLUMNS[index];
+        }),
+        'Daily_Metrics header row matches the expected 7 columns (A:G)'
+      );
+    }
 
     var leadsSheet = spreadsheet.getSheetByName(LEADS_TAB);
     if (leadsSheet) {

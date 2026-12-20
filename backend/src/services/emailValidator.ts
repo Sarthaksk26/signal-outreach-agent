@@ -16,6 +16,10 @@ export interface ValidateMxOptions {
 const EMAIL_SYNTAX = /^[a-zA-Z0-9._%+-]+@([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)$/;
 const DEFAULT_TIMEOUT_MS = 4000;
 
+export function isValidEmailSyntax(email: string): boolean {
+  return EMAIL_SYNTAX.test(email.trim());
+}
+
 export function extractDomain(email: string): string | null {
   const trimmed = email.trim().toLowerCase();
   const match = EMAIL_SYNTAX.exec(trimmed);

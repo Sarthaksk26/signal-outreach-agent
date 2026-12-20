@@ -114,8 +114,9 @@ Create a Google Sheet and share it with the service account email from your Goog
 | `Leads` | `A2:U` (21) | `lead_id`, `source`, `market_track`, `company`, `role`, `location`, `job_url`, `recruiter_name`, `recruiter_email`, `linkedin_url`, `fit_score`, `resume_track`, `email_subject`, `email_body`, `linkedin_note`, `eval_status`, `status`, `sent_at`, `followup_count`, `replied`, `notes` |
 | `Outreach_Log` | `A2:G` (7) | `timestamp`, `lead_id`, `channel`, `recipient`, `action`, `provider_used`, `error_message` |
 | `Config` | `A2:B` | `key`, `value` pairs: `dry_run`, `daily_email_cap` (default 20), `min_delay_sec` (45), `max_delay_sec` (120), `lwd_date` (e.g. `2027-01-25`) |
+| `Daily_Metrics` | `A2:G` (7) | `date`, `scraped`, `emails_sent`, `linkedin_sent`, `followups_sent`, `replies`, `interviews` |
 
-A workbook may also have a `Daily_Metrics` tab for reporting; no backend or bot code reads or writes it.
+`Daily_Metrics` is synced automatically (non-blocking, best-effort) after scrape, sniper ingest, email/follow-up sends, and lead updates that affect replies, interviews, or LinkedIn sends, and can be refreshed on demand via `POST /api/metrics/sync`. Both the backend and the Apps Script bot update today's IST (`Asia/Kolkata`, `YYYY-MM-DD`) row in place or append a new day, and auto-create the tab if it is missing. `replies` and `interviews` are snapshots of total `Leads` rows marked replied / set to `INTERVIEW`.
 
 ### 5. Run locally
 
@@ -143,8 +144,8 @@ npm --prefix frontend run build
 npm --prefix frontend run test:e2e
 ```
 
-- Backend tests are hermetic (19 tests across `phase1`/`phase2`/`phase3`); they inject fake Sheets clients, transporters, LLM/fetch, and MX resolvers, and need no `.env`, network, Google credentials, or Ollama.
-- Playwright starts Vite and mocks `**/api/**` (`/api/health`, `/api/leads`, `/api/followups/due`, `/api/mailer/status`, and `PATCH /api/leads/:rowIndex`), then checks the LWD countdown, `DRY RUN: ON` badge, live `X / 280 chars` LinkedIn note counter, and **Approve for Batch** request. One-time browser install from `frontend/`: `npx playwright install chromium`.
+- Backend tests are hermetic (31 tests across `phase1`/`phase2`/`phase3`); they inject fake Sheets clients, transporters, LLM/fetch, and MX resolvers, and need no `.env`, network, Google credentials, or Ollama.
+- Playwright starts Vite and mocks `**/api/**` (`/api/health`, `/api/leads`, `/api/followups/due`, `/api/mailer/status`, `/api/scrape`, `/api/leads/process`, `/api/metrics/sync`, `PATCH /api/leads/:rowIndex`, send-one, follow-ups, and batch endpoints), then checks the LWD countdown, `DRY RUN: ON` badge, live `X / 280 chars` LinkedIn note counter, button visibility/disabled matrix across tabs, header/batch busy/cap states, the URL-only sniper guard toast, and `PATCH /api/leads/:rowIndex` actions. One-time browser install from `frontend/`: `npx playwright install chromium`.
 - Single backend test: from `backend/`, run `npx vitest run src/__tests__/phase2.test.ts` (add `-t "name"` for one case).
 - Python scraper syntax check: `python -m py_compile scraper/fetch_jobs.py`.
 - `mobile-bot/Code.gs` is standalone Apps Script; deploy it directly in the Sheet, not through Node.

@@ -18,6 +18,22 @@ interface ToastState {
 const REVIEW_STATUSES = new Set(['READY_FOR_REVIEW', 'NEEDS_MANUAL_EDIT', 'INVALID_EMAIL', 'FAILED']);
 const APPROVED_STATUSES = new Set(['APPROVED', 'SENDING']);
 const SENT_STATUSES = new Set(['SENT', 'DRY_RUN_SENT', 'LINKEDIN_SENT']);
+const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/;
+const URL_IN_TEXT = /\b(?:https?:\/\/|www\.)[^\s]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/[^\s]*/gi;
+const SNIPER_POST_TEXT_REQUIRED_MESSAGE =
+  "Please paste the actual job post text (not just the LinkedIn link) so the AI doesn't guess company/role details.";
+
+function isValidEmail(value: string): boolean {
+  return EMAIL_REGEX.test(value.trim());
+}
+
+function nonUrlPostTextLength(rawPost: string): number {
+  return rawPost
+    .replace(URL_IN_TEXT, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s|:;,.!?()<>-]+|[\s|:;,.!?()<>-]+$/g, '')
+    .trim().length;
+}
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -87,44 +103,50 @@ export function App() {
   }, [mailerStatus?.running, refreshAll, showToast]);
 
   const counts = useMemo(() => {
+    const statusOf = (lead: Lead) => lead.status.trim().toUpperCase();
     return {
-      review: leads.filter((l) => REVIEW_STATUSES.has(l.status.toUpperCase())).length,
-      approved: leads.filter((l) => APPROVED_STATUSES.has(l.status.toUpperCase())).length,
-      sent: leads.filter((l) => SENT_STATUSES.has(l.status.toUpperCase())).length,
+      review: leads.filter((l) => REVIEW_STATUSES.has(statusOf(l))).length,
+      approved: leads.filter((l) => APPROVED_STATUSES.has(statusOf(l))).length,
+      sent: leads.filter((l) => SENT_STATUSES.has(statusOf(l))).length,
       followups: followupsDue.length,
-      new: leads.filter((l) => l.status.toUpperCase() === 'NEW').length,
+      new: leads.filter((l) => statusOf(l) === 'NEW').length,
       all: leads.length,
     };
   }, [leads, followupsDue]);
 
   const approvedWithEmailCount = useMemo(() => {
     return leads.filter(
-      (l) => l.status.toUpperCase() === 'APPROVED' && l.recruiter_email.trim() !== '',
+      (l) => l.status.trim().toUpperCase() === 'APPROVED' && isValidEmail(l.recruiter_email),
     ).length;
   }, [leads]);
 
   const visibleLeads = useMemo(() => {
+    const statusOf = (lead: Lead) => lead.status.trim().toUpperCase();
     switch (activeTab) {
       case 'review':
-        return leads.filter((l) => REVIEW_STATUSES.has(l.status.toUpperCase()));
+        return leads.filter((l) => REVIEW_STATUSES.has(statusOf(l)));
       case 'approved':
-        return leads.filter((l) => APPROVED_STATUSES.has(l.status.toUpperCase()));
+        return leads.filter((l) => APPROVED_STATUSES.has(statusOf(l)));
       case 'sent':
-        return leads.filter((l) => SENT_STATUSES.has(l.status.toUpperCase()));
+        return leads.filter((l) => SENT_STATUSES.has(statusOf(l)));
       case 'followups':
         return followupsDue;
       case 'new':
-        return leads.filter((l) => l.status.toUpperCase() === 'NEW');
+        return leads.filter((l) => statusOf(l) === 'NEW');
       case 'all':
         return leads;
     }
   }, [activeTab, leads, followupsDue]);
 
-  const dryRun = mailerStatus?.dryRun ?? health?.config['dry_run']?.toUpperCase() !== 'FALSE';
+  const dryRun =
+    mailerStatus?.dryRun ??
+    ((health?.config['dry_run'] ?? '').trim().toUpperCase() !== 'FALSE');
   const lwdDate = health?.config['lwd_date'] || '2027-01-25';
   const daysLeft = health?.daysLeftToLwd;
   const sentToday = mailerStatus?.sentToday ?? 0;
-  const dailyCap = mailerStatus?.dailyCap ?? Number(health?.config['daily_email_cap'] || 20);
+  const parsedCap = Number(health?.config['daily_email_cap'] || 20);
+  const dailyCap = mailerStatus?.dailyCap ?? (Number.isFinite(parsedCap) ? parsedCap : 20);
+  const capReached = dailyCap > 0 && sentToday >= dailyCap;
 
   async function handleScrape() {
     setHeaderBusy('scrape');
@@ -159,8 +181,8 @@ export function App() {
   }
 
   async function handleParsePost() {
-    if (rawPost.trim().length < 15) {
-      showToast('Paste at least 15 characters from a LinkedIn hiring post.', 'error');
+    if (nonUrlPostTextLength(rawPost) < 15) {
+      showToast(SNIPER_POST_TEXT_REQUIRED_MESSAGE, 'error');
       return;
     }
     setSniperBusy(true);
@@ -192,11 +214,16 @@ export function App() {
       } else {
         showToast(`Updated row #${rowIndex}${payload.status ? ` → ${payload.status}` : ''}.`, 'success');
       }
-      const [f, m] = await Promise.all([api.getFollowupsDue(), api.getMailerStatus()]);
-      setFollowupsDue(f.leads);
-      setMailerStatus(m);
+      try {
+        const [f, m] = await Promise.all([api.getFollowupsDue(), api.getMailerStatus()]);
+        setFollowupsDue(f.leads);
+        setMailerStatus(m);
+      } catch {
+        // The save succeeded; do not surface a secondary refresh failure as a save error.
+      }
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Failed to update lead.', 'error');
+      throw error;
     }
   }
 
@@ -212,6 +239,7 @@ export function App() {
       await refreshAll();
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Send failed.', 'error');
+      throw error;
     }
   }
 
@@ -227,6 +255,7 @@ export function App() {
       await refreshAll();
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Follow-up send failed.', 'error');
+      throw error;
     }
   }
 
@@ -294,7 +323,8 @@ export function App() {
           </button>
           <button
             className="btn btn-primary"
-            disabled={headerBusy !== null}
+            disabled={headerBusy !== null || counts.new === 0}
+            title={counts.new === 0 ? 'No NEW leads to process.' : undefined}
             onClick={handleProcessNew}
           >
             {headerBusy === 'process' ? 'Processing...' : 'Process 5 New Leads'}
@@ -408,7 +438,14 @@ export function App() {
           <div style={{ display: 'flex', gap: 8 }}>
             <button
               className="btn btn-primary"
-              disabled={mailerStatus?.running || approvedWithEmailCount === 0}
+              disabled={mailerStatus?.running || approvedWithEmailCount === 0 || capReached}
+              title={
+                capReached
+                  ? 'Daily email cap reached.'
+                  : approvedWithEmailCount === 0
+                    ? 'No APPROVED leads with a valid recruiter email.'
+                    : undefined
+              }
               onClick={handleStartBatch}
             >
               Start Spaced Batch Send
@@ -438,6 +475,8 @@ export function App() {
               lead={lead}
               isFollowupTab={activeTab === 'followups'}
               dryRun={dryRun}
+              sentToday={sentToday}
+              dailyCap={dailyCap}
               onSave={handleSaveLead}
               onSendOne={handleSendOne}
               onSendFollowup={handleSendFollowup}
