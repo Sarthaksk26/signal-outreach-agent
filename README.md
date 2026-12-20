@@ -1,0 +1,177 @@
+# Signal Outreach Agent
+
+[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+A **local-first, human-in-the-loop job discovery and recruiter outreach CRM** with a **24/7 serverless mobile sidecar**. It combines a React/Vite dashboard, Express/TypeScript API, Python `python-jobspy` scraper, multi-provider LLM failover, deterministic SDET-quality guardrails, and Gmail SMTP sending — all persisted in a single **Google Sheet**.
+
+A separate **Telegram + Google Apps Script** bot shares the same sheet, so you can draft leads from a pasted LinkedIn hiring post, review queues, and let a 15-minute cloud trigger send approved emails while your laptop is off.
+
+> Replace `OWNER/REPO` in the CI badge URL once you push to GitHub.
+
+## Architecture
+
+```text
+LOCAL LAPTOP (interactive, on-demand)                           24/7 SERVERLESS (no server)
++-------------------------------------------+                   +-------------------------------------+
+| React/Vite Dashboard  --/api--> Express   |                   | Telegram <--webhook--> Apps Script  |
+| :5173                          API :4000  |                   | doPost(e): ALLOWED_CHAT_ID lock     |
+|   |                             |         |                   |   |-> Gemini -> Groq failover      |
+|   | review, inline edits,       |         |                   |   |-> deterministic JS quality gate|
+|   | batch controls              |         |                   |   |-> append Leads + inline buttons |
+|   v                             v         |                   |   |-> /next, /status, approve/send/skip
+| approval queue            JobSpy scraper  |                   |   |                                 |
+|                           LLM failover:   |                   |   +-> 15-min trigger: send at most  |
+|                           Gemini -> Gemma |                   |       one APPROVED email in window  |
+|                           -> Groq -> Ollama|                  |       MailApp + Drive resume attach |
+|                           Quality Gate    |                   |       SENT / DRY_RUN_SENT + log     |
+|                           Gmail SMTP      |                   +------------------+------------------+
++---------------------------+---------------+                                      |
+                            |  Google Sheets API (service account)                 | SpreadsheetApp
+                            v                                                      v
++------------------------------------------------------------------------------------------------------+
+| GOOGLE SHEETS CRM (single source of truth): Leads!A2:U (21 cols) | Outreach_Log!A2:G | Config!A2:B    |
++------------------------------------------------------------------------------------------------------+
+```
+
+Full ASCII diagram, sync protocol, and engineering trade-offs: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Features
+
+- **Local dashboard (`frontend/`):** React 19 + Vite 6. Review queue with inline recruiter/draft editing, live subject/word/280-char counters, **Copy Note & Open LinkedIn**, approve/skip actions, spaced batch sending, follow-up view, and live mailer status polling.
+- **Express API (`backend/`):** Express 5 + TypeScript ESM. Services for scraping, hiring-post parsing, LLM routing, quality gating, Sheets persistence, SMTP batch sending, and follow-ups.
+- **Multi-market discovery (`scraper/`):** `python-jobspy` scraper for India/global markets plus a rate-limited LinkedIn path with jitter. Contract: stdout is only a JSON array; diagnostics go to stderr as warnings.
+- **3-provider / 4-tier LLM failover (`llmRouter.ts`):** native Node `fetch` across Gemini primary (`gemini-3.5-flash-lite`) -> Gemini fallback (`gemma-4-31b-it`) -> Groq (`openai/gpt-oss-20b`) -> local Ollama (`qwen3:8b`), skipping tiers without keys, stripping reasoning blocks/code fences, and validating JSON with Zod.
+- **Deterministic SDET quality gate (`qualityGate.ts`):** blocks clichés, placeholders, unowned/hallucinated skills, length violations, and drafts missing a real proof point (`Playwright`, `Instagram`, `vivahvedh`, `TypeScript`, `Docker`, `ISTQB`). Failed drafts retry once with issues fed back; unresolved ones go to manual review.
+- **Google Sheets CRM (`sheetsService.ts`):** single-batch reads, normalized dedupe, formula-safe `RAW` writes, and exponential backoff on 429/5xx. No SQLite or other database.
+- **Gmail SMTP guardrails (`mailerService.ts`):** plain-text email with resume attachment; `dry_run` on by default; live sends enforce `daily_email_cap` against IST-day `EMAIL_SENT`/`FOLLOWUP_SENT` log rows and lock rows as `SENDING` before SMTP. Follow-ups trigger after 4 days, max 2, only for `SENT`, unreplied leads.
+- **24/7 mobile bot (`mobile-bot/Code.gs`):** standalone Google Apps Script bot. Paste a LinkedIn hiring post -> structured lead + email + LinkedIn note drafted with Gemini and Groq failover -> same deterministic JS quality gate -> deduped and appended to `Leads`. Commands: `/next`, `/status`; inline buttons: **Approve**, **Send Now**, **Skip**. A 15-minute cloud trigger sends at most one `APPROVED` email per tick during 9:00 AM–6:30 PM IST, with a script lock, daily cap, dry-run redirect, Drive resume attachment, and one-line Telegram confirmation.
+- **Privacy, CI, and UI smoke test:** sanitized `profile.example.json` fallback keeps CI secret-free; GitHub Actions runs backend typecheck/tests/build, frontend build, and Python syntax check; a mocked Playwright test verifies the dashboard header, dry-run badge, live LinkedIn note counter, and approval `PATCH`.
+
+## Tech Stack
+
+| Layer | Tools |
+| --- | --- |
+| Frontend | React 19, Vite 6, TypeScript, Playwright smoke test |
+| Backend | Node 24, Express 5, TypeScript ESM, Zod, Nodemailer, Google Sheets API |
+| Scraper | Python 3.12+, `python-jobspy` |
+| LLMs | Google AI Studio (Gemini), Groq, local Ollama |
+| Database | Google Sheets (`Leads`, `Outreach_Log`, `Config`) |
+| Mobile bot | Google Apps Script (V8), Telegram Bot API, Gmail `MailApp`, Google Drive |
+
+## Quick Start
+
+### Prerequisites
+
+- Node.js 24+ and npm
+- Python 3.12+ (3.14 works locally; CI uses 3.12)
+- A Google Sheet with the tabs below and a Google Cloud service account that has edit access to it
+- Gmail account with an App Password for SMTP
+- Optional: Gemini, Groq, and Ollama credentials/runtime for LLM drafting
+
+### 1. Install dependencies
+
+PowerShell from the repo root:
+
+```powershell
+npm --prefix backend install
+npm --prefix frontend install
+python -m venv scraper/.venv
+scraper\.venv\Scripts\python.exe -m pip install -r scraper\requirements.txt
+```
+
+macOS/Linux excludes the Windows path; use `scraper/.venv/bin/python -m pip install -r scraper/requirements.txt` instead.
+
+### 2. Configure `.env` at the repo root
+
+Copy `.env.example` to `.env` and fill in real values. The backend loads this root file regardless of cwd, and resolves `GOOGLE_SERVICE_ACCOUNT_PATH` and `RESUME_SDET_PATH` relative to the repo root.
+
+Required groups:
+
+- `PORT` (default `4000`; Vite proxies `/api` to `http://localhost:4000`)
+- `SPREADSHEET_ID`
+- `GOOGLE_SERVICE_ACCOUNT_PATH` — put the private service-account JSON under `secrets/` (whole folder is git-ignored)
+- `GEMINI_API_KEY`, optional `GEMINI_MODEL`/`GEMINI_FALLBACK_MODEL`
+- `GROQ_API_KEY`, optional `GROQ_MODEL`
+- optional `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` for Ollama
+- `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `TEST_RECIPIENT_EMAIL`
+- `RESUME_SDET_PATH` — path to the resume PDF attached to emails (PDFs under `assets/` are git-ignored)
+
+Never commit `.env`; only `.env.example` is tracked.
+
+### 3. Add the candidate profile
+
+- `backend/src/config/profile.json` is **private and git-ignored**. Copy `backend/src/config/profile.example.json` there and fill in your real details/skills.
+- If `profile.json` is absent (for example in CI), `profileLoader.ts` falls back to the sanitized `profile.example.json`. Tracked examples contain no personal contact details or compensation expectations, and the loader strips unknown keys. Do not put private fields in tracked files.
+- The bot's prompt facts live in `mobile-bot/Code.gs`; keep skills and truthful framing in sync with your profile.
+
+### 4. Prepare the Google Sheet
+
+Create a Google Sheet and share it with the service account email from your Google Cloud project. It needs these tabs and header rows:
+
+| Tab | Range | Columns (in order) |
+| --- | --- | --- |
+| `Leads` | `A2:U` (21) | `lead_id`, `source`, `market_track`, `company`, `role`, `location`, `job_url`, `recruiter_name`, `recruiter_email`, `linkedin_url`, `fit_score`, `resume_track`, `email_subject`, `email_body`, `linkedin_note`, `eval_status`, `status`, `sent_at`, `followup_count`, `replied`, `notes` |
+| `Outreach_Log` | `A2:G` (7) | `timestamp`, `lead_id`, `channel`, `recipient`, `action`, `provider_used`, `error_message` |
+| `Config` | `A2:B` | `key`, `value` pairs: `dry_run`, `daily_email_cap` (default 20), `min_delay_sec` (45), `max_delay_sec` (120), `lwd_date` (e.g. `2027-01-25`) |
+
+A workbook may also have a `Daily_Metrics` tab for reporting; no backend or bot code reads or writes it.
+
+### 5. Run locally
+
+```powershell
+# Terminal 1 — backend API on http://localhost:4000
+npm --prefix backend run dev
+
+# Terminal 2 — dashboard on http://localhost:5173
+npm --prefix frontend run dev
+```
+
+### 6. Optional: turn on the 24/7 Telegram bot
+
+Follow [`mobile-bot/SETUP.md`](mobile-bot/SETUP.md). It walks through pasting `Code.gs` into the Sheet's Apps Script project, setting Script Properties (no secrets in code), uploading the resume to Drive, deploying the Web App, registering the webhook with `setWebhook`, running `checkSetup()`, and creating the 15-minute `processOneApprovedEmail` trigger.
+
+## Commands & Verification
+
+From the repo root:
+
+```powershell
+npm --prefix backend run typecheck
+npm --prefix backend run test
+npm --prefix backend run build
+npm --prefix frontend run build
+npm --prefix frontend run test:e2e
+```
+
+- Backend tests are hermetic (19 tests across `phase1`/`phase2`/`phase3`); they inject fake Sheets clients, transporters, LLM/fetch, and MX resolvers, and need no `.env`, network, Google credentials, or Ollama.
+- Playwright starts Vite and mocks `**/api/**` (`/api/health`, `/api/leads`, `/api/followups/due`, `/api/mailer/status`, and `PATCH /api/leads/:rowIndex`), then checks the LWD countdown, `DRY RUN: ON` badge, live `X / 280 chars` LinkedIn note counter, and **Approve for Batch** request. One-time browser install from `frontend/`: `npx playwright install chromium`.
+- Single backend test: from `backend/`, run `npx vitest run src/__tests__/phase2.test.ts` (add `-t "name"` for one case).
+- Python scraper syntax check: `python -m py_compile scraper/fetch_jobs.py`.
+- `mobile-bot/Code.gs` is standalone Apps Script; deploy it directly in the Sheet, not through Node.
+
+## Safety & Security
+
+- **Secrets stay local:** `.gitignore` excludes `.env`/`.env.*` (except `.env.example`), `secrets/`, service-account JSONs, PDFs under `assets/` (except `.gitkeep`), `backend/src/config/profile.json`, virtualenvs, build output, and test artifacts. Never stage or log private files.
+- **Dry-run default:** `Config.dry_run` missing/blank means dry-run. Only exact `TRUE` is dry-run; any other value (e.g. `FALSE`) sends live. Dry-run redirects to `TEST_RECIPIENT_EMAIL`, prefixes subjects with `[DRY RUN -> <original>]`, logs separately, and never updates live counters/`sent_at`.
+- **Human approval:** nothing is emailed automatically without explicit approval (`Approve for Batch`/`Send Now` or Telegram buttons). Local senders lock rows as `SENDING` before handoff and enforce the IST-day `daily_email_cap`; dry-run uses a fixed 2-second batch delay.
+- **Truthful drafting:** the prompt and quality gates separate 2+ years of manual/release QA from hands-on Playwright/TypeScript automation work and block unowned skills or clichés. Do not weaken the gate to improve pass rate.
+- **Telegram allowlist:** every `doPost(e)` checks `ALLOWED_CHAT_ID` and silently returns HTTP 200 for anything else. Script Properties hold all bot credentials; error messages redact token/key values.
+- **No live testing against real credentials:** use unit tests, Playwright mocks, or dry-run when validating changes. Do not run scrape/batch/follow-up flows against real accounts just to test.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pushes to `main` and pull requests:
+
+1. `backend-ci` — Node 24: `npm ci`, `npm run typecheck`, `npm run test`, `npm run build` (no `.env`/secrets; profile falls back to example).
+2. `frontend-ci` — Node 24: `npm ci`, `npm run build`.
+3. `scraper-syntax` — Python 3.12: `python -m py_compile scraper/fetch_jobs.py`.
+
+## Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — full dual-surface ASCII diagram, sync contract, and trade-offs (Google Sheets + service account vs SQLite/OAuth, deterministic quality gate on LLM output, HITL LinkedIn vs ban risk, single-sender lock preventing laptop/cloud collisions).
+- [`mobile-bot/SETUP.md`](mobile-bot/SETUP.md) — step-by-step Telegram + Apps Script deployment.
+- [`AGENTS.md`](AGENTS.md) — repository layout, commands, schema, quality gate, and secret-handling rules for contributors/agents.
+
+## License
+
+[MIT](LICENSE)

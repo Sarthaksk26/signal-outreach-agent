@@ -1,0 +1,163 @@
+import type { CandidateProfile } from '../types.js';
+
+export interface OutreachDraft {
+  email_subject: string;
+  email_body: string;
+  linkedin_note: string;
+}
+
+export interface QualityGateResult {
+  passed: boolean;
+  issues: string[];
+}
+
+const CLICHE_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: 'delve', pattern: /\bdelve\b/i },
+  { label: 'thrilled', pattern: /\bthrilled\b/i },
+  { label: 'synergy', pattern: /\bsynergy\b/i },
+  { label: 'leverage', pattern: /\bleverage\b/i },
+  { label: 'testament', pattern: /\btestament\b/i },
+  {
+    label: 'i hope this email finds you well',
+    pattern: /\bi hope this email finds you well\b/i,
+  },
+  { label: 'passionate', pattern: /\bpassionate\b/i },
+  { label: 'rockstar', pattern: /\brockstar\b/i },
+  { label: 'ninja', pattern: /\bninja\b/i },
+  { label: 'cutting-edge', pattern: /\bcutting-edge\b/i },
+  { label: 'game-changer', pattern: /\bgame-changer\b/i },
+  { label: 'esteemed', pattern: /\besteemed\b/i },
+  { label: 'robust', pattern: /\brobust\b/i },
+];
+
+const PLACEHOLDER_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: '[name]', pattern: /\[name\]/i },
+  { label: '[company]', pattern: /\[company\]/i },
+  { label: '[role]', pattern: /\[role\]/i },
+  { label: '{{', pattern: /\{\{/ },
+  { label: '}}', pattern: /\}\}/ },
+  { label: 'undefined', pattern: /\bundefined\b/i },
+  { label: 'null', pattern: /\bnull\b/i },
+  { label: 'tbd', pattern: /\btbd\b/i },
+];
+
+const UNOWNED_SKILL_PATTERNS: ReadonlyArray<{ label: string; skillKey: string; pattern: RegExp }> =
+  [
+    { label: 'Selenium', skillKey: 'selenium', pattern: /\bselenium\b/i },
+    { label: 'Cypress', skillKey: 'cypress', pattern: /\bcypress\b/i },
+    { label: 'Katalon', skillKey: 'katalon', pattern: /\bkatalon\b/i },
+    { label: 'Appium', skillKey: 'appium', pattern: /\bappium\b/i },
+    { label: 'PyTorch', skillKey: 'pytorch', pattern: /\bpytorch\b/i },
+    { label: 'TensorFlow', skillKey: 'tensorflow', pattern: /\btensorflow\b/i },
+    { label: 'Kubernetes', skillKey: 'kubernetes', pattern: /\bkubernetes\b/i },
+    { label: 'Terraform', skillKey: 'terraform', pattern: /\bterraform\b/i },
+    // Guard against matching "JavaScript" when checking for Java.
+    { label: 'Java', skillKey: 'java', pattern: /\bjava\b(?!script)/i },
+    { label: 'C#', skillKey: 'c#', pattern: /(?<![a-z0-9])c#(?![a-z0-9])/i },
+    { label: 'Ruby', skillKey: 'ruby', pattern: /\bruby\b/i },
+    { label: 'Golang', skillKey: 'golang', pattern: /\bgolang\b/i },
+    { label: 'Rust', skillKey: 'rust', pattern: /\brust\b/i },
+  ];
+
+const PROOF_POINTS = [
+  'playwright',
+  'instagram',
+  'vivahvedh',
+  'typescript',
+  'docker',
+  'istqb',
+] as const;
+
+export function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return 0;
+  }
+  return trimmed.split(/\s+/).length;
+}
+
+function isSkillAllowed(skillKey: string, allowedSkills: readonly string[]): boolean {
+  const lowerAllowed = allowedSkills.map((s) => s.toLowerCase());
+  return lowerAllowed.some((allowed) => {
+    if (skillKey === 'java') {
+      return /\bjava\b(?!script)/i.test(allowed);
+    }
+    return allowed.includes(skillKey);
+  });
+}
+
+export function findClichesAndPlaceholders(text: string): string[] {
+  const issues: string[] = [];
+  for (const { label, pattern } of CLICHE_PATTERNS) {
+    if (pattern.test(text)) {
+      issues.push(`Contains banned cliché: "${label}"`);
+    }
+  }
+  for (const { label, pattern } of PLACEHOLDER_PATTERNS) {
+    if (pattern.test(text)) {
+      issues.push(`Contains unresolved placeholder: "${label}"`);
+    }
+  }
+  return issues;
+}
+
+export function evaluateDraft(
+  draft: OutreachDraft,
+  profile: CandidateProfile,
+): QualityGateResult {
+  const issues: string[] = [];
+
+  const subject = draft.email_subject.trim();
+  const body = draft.email_body.trim();
+  const linkedinNote = draft.linkedin_note.trim();
+
+  const allText = `${subject}\n${body}\n${linkedinNote}`;
+  const bodyAndNote = `${body}\n${linkedinNote}`;
+
+  // 1. Cliché blocker & 2. Placeholder guard
+  issues.push(...findClichesAndPlaceholders(allText));
+
+  // 3. Length limits
+  if (subject.length === 0) {
+    issues.push('email_subject is empty');
+  } else if (subject.length > 85) {
+    issues.push(`email_subject exceeds 85 chars (${subject.length})`);
+  }
+
+  const bodyWords = countWords(body);
+  if (bodyWords < 25) {
+    issues.push(`email_body is too short (${bodyWords} words; minimum 25)`);
+  } else if (bodyWords > 100) {
+    issues.push(`email_body exceeds 100 words (${bodyWords} words)`);
+  }
+
+  if (linkedinNote.length < 30) {
+    issues.push(`linkedin_note is too short (${linkedinNote.length} chars; minimum 30)`);
+  } else if (linkedinNote.length > 280) {
+    issues.push(`linkedin_note exceeds 280 chars (${linkedinNote.length} chars)`);
+  }
+
+  // 4. Hallucination / unowned-skill guard
+  for (const { label, skillKey, pattern } of UNOWNED_SKILL_PATTERNS) {
+    if (isSkillAllowed(skillKey, profile.allowed_skills)) {
+      continue;
+    }
+    if (pattern.test(bodyAndNote)) {
+      issues.push(`Claims unowned skill not in profile.allowed_skills: "${label}"`);
+    }
+  }
+
+  // 5. Proof-point anchor check
+  const lowerBodyAndNote = bodyAndNote.toLowerCase();
+  const hasProofPoint = PROOF_POINTS.some((anchor) => lowerBodyAndNote.includes(anchor));
+  if (!hasProofPoint) {
+    issues.push(
+      `Missing genuine proof-point anchor (need one of: ${PROOF_POINTS.join(', ')})`,
+    );
+  }
+
+  return {
+    passed: issues.length === 0,
+    issues,
+  };
+}

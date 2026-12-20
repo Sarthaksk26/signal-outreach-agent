@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+secrets/
+*service-account*.json
+assets/*.pdf
+!assets/.gitkeep
+backend/src/config/profile.json
+node_modules/
+dist/
+frontend/dist/
+scraper/.venv/
+__pycache__/
+*.pyc
+*.log
+playwright-report/
+test-results/

@@ -1,0 +1,30 @@
+{
+  "name": "Your Name",
+  "location": "Your City, Country",
+  "preferred_locations": ["Remote", "Relocation"],
+  "lwd_date": "2027-01-25",
+  "summary": "QA / SDET with 2+ years of manual and release testing across mobile, web, and VR, plus hands-on Playwright + TypeScript automation (POM, API checks, GitHub Actions CI), ISTQB Foundation certification, and a Dockerized full-stack side project.",
+  "allowed_skills": [
+    "Playwright",
+    "TypeScript",
+    "JavaScript",
+    "Manual Testing",
+    "Regression Testing",
+    "Mobile QA (Android/iOS)",
+    "Web QA",
+    "VR-Oculus QA",
+    "Page Object Model",
+    "API Testing",
+    "Postman",
+    "Charles Proxy",
+    "GitHub Actions",
+    "Jira",
+    "TestRail",
+    "React",
+    "Node.js",
+    "Express",
+    "PostgreSQL",
+    "Docker",
+    "ISTQB Foundation"
+  ]
+}
