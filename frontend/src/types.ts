@@ -27,6 +27,8 @@ export interface HealthResponse {
   ok: boolean;
   config: Record<string, string>;
   daysLeftToLwd: number | null;
+  hunterConfigured?: boolean;
+  serperConfigured?: boolean;
 }
 
 export interface DailyMetrics {

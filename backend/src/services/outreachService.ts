@@ -19,6 +19,13 @@ import {
   type LlmJsonResult,
 } from './llmRouter.js';
 import {
+  EMAIL_BODY_MAX_WORDS,
+  EMAIL_BODY_TARGET_MAX_WORDS,
+  EMAIL_BODY_TARGET_MIN_WORDS,
+  EMAIL_SUBJECT_MAX_CHARS,
+  LINKEDIN_NOTE_MAX_CHARS,
+  LINKEDIN_NOTE_TARGET_MAX_CHARS,
+  LINKEDIN_NOTE_TARGET_MIN_CHARS,
   detectMinimumYearsRequirement,
   evaluateDraft,
   formatEmailBody,
@@ -142,30 +149,74 @@ export function calculateDaysLeftToLwd(lwdDateIso: string, now: Date = new Date(
   return Math.max(0, Math.ceil(diffMs / 86_400_000));
 }
 
-export function getNoticePeriodLine(daysLeft: number | null): string {
-  if (daysLeft !== null && daysLeft <= 30) {
-    return 'Serving notice — joining in under 30 days (LWD: Jan 25)';
+const MONTH_SHORT_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+export function formatLwdParts(lwdDateIso: string): { short: string; long: string } {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(lwdDateIso ?? '').trim());
+  if (!match) {
+    return { short: '', long: '' };
   }
-  return 'Serving notice period (LWD: Jan 25, 2027)';
+  const month = MONTH_SHORT_NAMES[Number(match[2]) - 1] ?? match[2] ?? '';
+  const day = Number(match[3]);
+  return {
+    short: `${month} ${day}`,
+    long: `${month} ${day}, ${match[1]}`,
+  };
 }
 
-function buildSystemPrompt(profile: CandidateProfile, noticeLine: string): string {
+export function getNoticePeriodLine(daysLeft: number | null, lwdDateIso = ''): string {
+  const parts = formatLwdParts(lwdDateIso);
+  if (daysLeft !== null && daysLeft <= 30) {
+    return parts.short
+      ? `Serving notice — joining in under 30 days (LWD: ${parts.short})`
+      : 'Serving notice — joining in under 30 days';
+  }
+  return parts.long
+    ? `Serving notice period (LWD: ${parts.long})`
+    : 'Serving notice period';
+}
+
+export function buildSystemPrompt(
+  profile: CandidateProfile,
+  noticeLine: string,
+  lwdDateIso = '',
+): string {
+  const lwdParts = formatLwdParts(lwdDateIso);
+  const lwdShort = lwdParts.short || 'LWD';
   return [
-    'You are drafting concise, human-sounding job outreach on behalf of the candidate below.',
+    'You are writing concise, human micro-storytelling job outreach on behalf of the candidate below.',
+    'Every email must read like a real person sharing one specific story, never a buzzword dump.',
     'STRICT RULES:',
     '- Return ONLY a valid JSON object matching the requested schema. No markdown fences or prose.',
     `- NEVER claim skills not in allowed_skills: ${profile.allowed_skills.join(', ')}.`,
     '- Do NOT mention Selenium, Cypress, Katalon, Appium, PyTorch, TensorFlow, Kubernetes, Terraform, Java, C#, Ruby, Golang, or Rust.',
-    '- NEVER use clichés: delve, thrilled, synergy, leverage, testament, I hope this email finds you well, passionate, rockstar, ninja, cutting-edge, game-changer, esteemed, robust.',
+    '- NEVER use clichés: delve, thrilled, thrilled to share, synergy, leverage, testament, I hope this email finds you well, passionate, rockstar, ninja, cutting-edge, game-changer, journey of a thousand miles, ever since I was, humbled, esteemed, robust.',
     '- NEVER leave placeholders like [name], [company], [role], {{...}}, undefined, null, or TBD.',
     '- Plain text only (no HTML, no bullet spam, no emojis).',
+    '- STRICT ANTI-HALLUCINATION: NEVER invent fake product stories ("I have used your app for years"), fake familiarity, or guessed tech stacks that are absent from the job description or notes. If JD notes are sparse, anchor Beat 1 cleanly on the exact role, company, and location.',
     '- NEVER claim "2 years of Playwright automation experience" or similar duration inflation.',
     '- Frame experience accurately and truthfully: 2+ years of manual/release QA testing Instagram across Android, iOS, web, and VR-Oculus, plus a hands-on Playwright + TypeScript E2E/API automation framework (POM, storage-state auth, custom fixtures, GitHub Actions CI) and live Dockerized full-stack experience (vivahvedh.com).',
     '- If the job description or job URL clearly requires 5+ years of minimum experience, set fit_score to 2 or lower (candidate has ~2.5 years).',
-    '- email_subject: recruiter-scannable, under 80 chars, following the pattern: "<Role> — Serving Notice (LWD Jan 25) | Sarthak Kumbhar". Shorten <Role> if needed to stay under 80 chars.',
-    '- email_body: 40-89 words (strictly under 90 words, max 100), direct and peer-to-peer.',
-    '- Format email_body exactly as: "Hi <Name>,\\n\\n<body>\\n\\nBest,\\nSarthak Kumbhar". Use blank lines between paragraphs; never return a single wall of text.',
-    '- linkedin_note: 60-260 characters (strictly <= 280 chars).',
+    `- email_subject: recruiter-scannable, under ${EMAIL_SUBJECT_MAX_CHARS} chars, following the pattern: "<Role> — Serving Notice (LWD ${lwdShort}) | ${profile.name}". Shorten <Role> if needed to stay under ${EMAIL_SUBJECT_MAX_CHARS} chars.`,
+    `- email_body: target ${EMAIL_BODY_TARGET_MIN_WORDS}-${EMAIL_BODY_TARGET_MAX_WORDS} words, hard max ${EMAIL_BODY_MAX_WORDS} words. Use exactly 3 short body paragraphs separated by blank lines (a 3-beat micro-story arc):`,
+    '  BEAT 1 — Grounded personalization hook (1-2 sentences): anchor on a real detail from the job title, company, location, or JD/post notes (release speed, mobile/web scope, Playwright/API automation needs). No invented product stories or guessed stacks.',
+    '  BEAT 2 — One real builder micro-story (2-3 sentences): tell one concise, authentic story from the candidate profile that matches the role instead of listing buzzwords. QA / Automation angle: 2+ years validating weekly releases across Android, iOS, foldables, web, and VR hardware, spotting manual regression bottlenecks, and building a Playwright + TypeScript UI/API framework (storageState, POM, GitHub Actions CI) to automate those flows cleanly. AI QA / Tooling angle (only when the JD mentions AI/modern QA tooling): pair 2+ years of release QA with building an open-source Playwright-tested AI outreach tool with a deterministic quality gate so drafts cannot hallucinate skills.',
+    '  BEAT 3 — Dynamic notice context & soft close (1-2 sentences): weave availability in naturally and end with a low-friction question.',
+    `- Format email_body exactly as: "Hi <Name>,\\n\\n<Beat 1>\\n\\n<Beat 2>\\n\\n<Beat 3>\\n\\nBest,\\n${profile.name}". Use blank lines between paragraphs; never return a single wall of text.`,
+    `- linkedin_note: target ${LINKEDIN_NOTE_TARGET_MIN_CHARS}-${LINKEDIN_NOTE_TARGET_MAX_CHARS} characters (strictly <= ${LINKEDIN_NOTE_MAX_CHARS} chars). Structure: "Hi <Name>," (or "Hi!") + specific role/company tie-in + one tight micro-story proof line + notice/availability + warm sign-off.`,
     '- Include at least one concrete proof point from the profile (Playwright, Instagram, vivahvedh, TypeScript, Docker, or ISTQB).',
     `- Include availability naturally: "${noticeLine}".`,
     '',
@@ -174,6 +225,24 @@ function buildSystemPrompt(profile: CandidateProfile, noticeLine: string): strin
     `Location: ${profile.location}`,
     `Preferred locations: ${profile.preferred_locations.join(', ')}`,
     `Summary: ${profile.summary}`,
+  ].join('\n');
+}
+
+export function buildLeadDraftUserPrompt(lead: Lead): string {
+  return [
+    'Score this job lead (fit_score integer 1-5) and draft micro-storytelling outreach.',
+    'Choose resume_track as "SDET_PLAYWRIGHT" (default for Playwright/QA/SDET) or "AI_QA" (only if AI/LLM evaluation focus).',
+    'Return JSON with exact keys: fit_score, resume_track, email_subject, email_body, linkedin_note.',
+    'Beat 1 must anchor only on the real facts below; do not invent product stories or tech stacks when JD notes are sparse.',
+    '',
+    `Company: ${lead.company}`,
+    `Role: ${lead.role}`,
+    `Location: ${lead.location}`,
+    `Market track: ${lead.market_track}`,
+    `Source: ${lead.source}`,
+    `Recruiter name: ${lead.recruiter_name || 'Unknown'}`,
+    `Job URL: ${lead.job_url}`,
+    `Notes / JD snippet: ${lead.notes}`,
   ].join('\n');
 }
 
@@ -249,6 +318,7 @@ function emptyEnrichment(): EnrichmentResult {
     suggested_contacts: [],
     notes: '',
     sources: [],
+    status_notes: [],
   };
 }
 
@@ -339,8 +409,8 @@ export async function processNewLeads(
   const [config, allLeads] = await Promise.all([sheets.getConfig(), sheets.getAllLeads()]);
   const lwdDate = config['lwd_date'] || profile.lwd_date;
   const daysLeft = calculateDaysLeftToLwd(lwdDate, now);
-  const noticeLine = getNoticePeriodLine(daysLeft);
-  const systemPrompt = buildSystemPrompt(profile, noticeLine);
+  const noticeLine = getNoticePeriodLine(daysLeft, lwdDate);
+  const systemPrompt = buildSystemPrompt(profile, noticeLine, lwdDate);
 
   const pendingLeads = allLeads
     .filter((lead) => lead.status.trim().toUpperCase() === 'NEW')
@@ -366,20 +436,7 @@ export async function processNewLeads(
       applyEnrichmentToLead(workingLead, enrichment, enrichmentUpdates);
     }
 
-    const userPrompt = [
-      'Score this job lead (fit_score integer 1-5) and draft outreach.',
-      'Choose resume_track as "SDET_PLAYWRIGHT" (default for Playwright/QA/SDET) or "AI_QA" (only if AI/LLM evaluation focus).',
-      'Return JSON with exact keys: fit_score, resume_track, email_subject, email_body, linkedin_note.',
-      '',
-      `Company: ${workingLead.company}`,
-      `Role: ${workingLead.role}`,
-      `Location: ${workingLead.location}`,
-      `Market track: ${workingLead.market_track}`,
-      `Source: ${workingLead.source}`,
-      `Recruiter name: ${workingLead.recruiter_name || 'Unknown'}`,
-      `Job URL: ${workingLead.job_url}`,
-      `Notes / JD snippet: ${workingLead.notes}`,
-    ].join('\n');
+    const userPrompt = buildLeadDraftUserPrompt(workingLead);
 
     const messages: ChatMessage[] = [
       { role: 'system', content: systemPrompt },
@@ -595,15 +652,16 @@ export async function ingestHiringPost(
   const config = await sheets.getConfig();
   const lwdDate = config['lwd_date'] || profile.lwd_date;
   const daysLeft = calculateDaysLeftToLwd(lwdDate, now);
-  const noticeLine = getNoticePeriodLine(daysLeft);
-  const systemPrompt = buildSystemPrompt(profile, noticeLine);
+  const noticeLine = getNoticePeriodLine(daysLeft, lwdDate);
+  const systemPrompt = buildSystemPrompt(profile, noticeLine, lwdDate);
 
   const regexEmail = extractEmailFromText(input.rawPost);
 
   const userPrompt = [
-    'Extract structured hiring lead details from this raw LinkedIn hiring post AND draft personalized outreach.',
+    'Extract structured hiring lead details from this raw LinkedIn hiring post AND draft micro-storytelling outreach.',
     'Return ONLY a valid JSON object with exact keys:',
     'recruiter_name, recruiter_email, company, role, location, market_track, fit_score, resume_track, email_subject, email_body, linkedin_note.',
+    'Beat 1 must anchor only on facts from the post (role, company, location, scope); never invent product usage or tech stack details.',
     'market_track MUST be one of: "India-Local", "India-Remote", "Global-Remote", "Intl-Relocation".',
     'resume_track MUST be one of: "SDET_PLAYWRIGHT", "AI_QA".',
     'fit_score MUST be an integer from 1 to 5.',

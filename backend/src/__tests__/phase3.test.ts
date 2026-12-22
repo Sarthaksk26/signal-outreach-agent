@@ -29,9 +29,9 @@ function makeLead(overrides: Partial<Lead> = {}): Lead {
     recruiter_email: 'priya@acme.example',
     fit_score: '5',
     email_subject: 'Playwright QA Engineer — Serving Notice (LWD Jan 25) | Sarthak Kumbhar',
-    email_body: `Hi Priya,\n\nSaw the Playwright QA role at Acme. I have 2+ years of manual/release QA testing Instagram across Android, iOS, web, and VR-Oculus, plus hands-on Playwright + TypeScript automation on GitHub Actions CI. Serving notice period (LWD: Jan 25, 2027). Happy to share a sample.\n\nBest,\n${profile.name}`,
+    email_body: `Hi Priya,\n\nSaw the Playwright QA Engineer role at Acme FinTech in Mumbai and the focus on release speed across mobile and web.\n\nIn my 2+ years of release QA at Instagram, I validated weekly builds across Android, iOS, web, and VR hardware, spotted manual regression bottlenecks, and built a Playwright + TypeScript UI/API framework with POM and GitHub Actions CI to automate those flows cleanly.\n\nI am serving notice with a last working day of Jan 25, 2027, and would be glad to share a sample—would a short call this week work?\n\nBest,\n${profile.name}`,
     linkedin_note:
-      'Hi Priya, saw the Playwright QA role at Acme. 2+ years testing Instagram plus hands-on Playwright + TypeScript automation. Serving notice (LWD Jan 25). Open to connect?',
+      'Hi Priya, I saw the Playwright QA Engineer role at Acme FinTech and its mobile/web release focus. In 2+ years of release QA at Instagram I built a Playwright + TypeScript UI/API framework with CI. Serving notice (LWD Jan 25, 2027) — open to connect?',
     status: 'APPROVED',
     ...overrides,
   };

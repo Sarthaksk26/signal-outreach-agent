@@ -23,9 +23,9 @@ function makeLead(overrides: Record<string, unknown> = {}) {
     resume_track: 'SDET_PLAYWRIGHT',
     email_subject: 'SDET - Playwright — Serving Notice (LWD Jan 25) | Sarthak Kumbhar',
     email_body:
-      'Hi Priya,\n\nI saw your opening for an SDET focused on Playwright and TypeScript. I bring 2+ years of manual and release QA testing Instagram across Android, iOS, web, and VR, plus hands-on Playwright and TypeScript automation with Page Object Model and GitHub Actions CI, and I built and deployed vivahvedh.com with Docker. I am serving notice with a last working day of Jan 25, 2027. Would you be open to a short chat this week?\n\nBest,\nSarthak Kumbhar',
+      'Hi Priya,\n\nI saw your SDET opening at Acme QA Labs focused on Playwright and TypeScript, especially the mix of UI and API coverage across weekly releases.\n\nIn my 2+ years of release QA at Instagram, I validated weekly builds across Android, iOS, web, and VR hardware, spotted manual regression bottlenecks, and built a Playwright + TypeScript UI/API framework with POM and GitHub Actions CI.\n\nI am serving notice with a last working day of Jan 25, 2027, so I can join within 30 days—would a short call this week work?\n\nBest,\nSarthak Kumbhar',
     linkedin_note:
-      'Hi Priya, I saw your SDET opening. I have 2+ years of QA on Instagram plus hands-on Playwright/TypeScript automation and a Dockerized side project. I am serving notice and would love to connect.',
+      'Hi Priya, I saw your SDET opening at Acme QA Labs and its Playwright + TypeScript focus. In 2+ years of release QA at Instagram, I built a Playwright UI/API framework with CI. Serving notice (LWD Jan 25, 2027) — open to connect?',
     eval_status: 'PASS',
     status: 'READY_FOR_REVIEW',
     sent_at: '',
@@ -363,6 +363,14 @@ test('dashboard shows LWD countdown, dry-run badge, live note counter, and appro
   const noteTextarea = noteLabel.locator('textarea');
   const initialNote = await noteTextarea.inputValue();
   await expect(noteLabel).toContainText(`${initialNote.length} / 280 chars`);
+
+  const bodyLabel = page.locator('label.field', { hasText: 'Email Body' });
+  const bodyTextarea = bodyLabel.locator('textarea');
+  const initialBody = await bodyTextarea.inputValue();
+  const initialBodyWords = initialBody.trim().split(/\s+/).filter(Boolean).length;
+  await expect(bodyLabel).toContainText(`${initialBodyWords} / 130 words`);
+  expect(initialBodyWords).toBeLessThanOrEqual(130);
+  expect(initialBodyWords).toBeGreaterThanOrEqual(75);
 
   const updatedNote = 'Short QA note under 280 chars.';
   await noteTextarea.fill(updatedNote);

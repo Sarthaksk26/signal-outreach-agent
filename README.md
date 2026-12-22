@@ -1,13 +1,11 @@
 # Signal Outreach Agent
 
-[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+[![CI](https://github.com/Sarthaksk26/signal-outreach-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Sarthaksk26/signal-outreach-agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A **local-first, human-in-the-loop job discovery and recruiter outreach CRM** with a **24/7 serverless mobile sidecar**. It combines a React/Vite dashboard, Express/TypeScript API, Python `python-jobspy` scraper, multi-provider LLM failover, deterministic SDET-quality guardrails, and Gmail SMTP sending — all persisted in a single **Google Sheet**.
 
 A separate **Telegram + Google Apps Script** bot shares the same sheet, so you can draft leads from a pasted LinkedIn hiring post, review queues, and let a 15-minute cloud trigger send approved emails while your laptop is off.
-
-> Replace `OWNER/REPO` in the CI badge URL once you push to GitHub.
 
 ## Architecture
 
@@ -38,15 +36,16 @@ Full ASCII diagram, sync protocol, and engineering trade-offs: [`docs/ARCHITECTU
 
 ## Features
 
-- **Local dashboard (`frontend/`):** React 19 + Vite 6. Review queue with inline recruiter/draft editing, live subject/word/280-char counters, **Copy Note & Open LinkedIn**, approve/skip actions, spaced batch sending, follow-up view, and live mailer status polling.
-- **Express API (`backend/`):** Express 5 + TypeScript ESM. Services for scraping, hiring-post parsing, LLM routing, quality gating, Sheets persistence, SMTP batch sending, and follow-ups.
+- **Local dashboard (`frontend/`):** React 19 + Vite 6. Review queue with inline recruiter/draft editing, live subject / 130-word / 280-char counters, **Copy Note & Open LinkedIn**, approve/skip actions, spaced batch sending, follow-up view, and live mailer status polling.
+- **Express API (`backend/`):** Express 5 + TypeScript ESM. Services for scraping, hiring-post parsing, LLM routing, quality gating, contact enrichment, Sheets persistence, SMTP batch sending, and follow-ups.
 - **Multi-market discovery (`scraper/`):** `python-jobspy` scraper for India/global markets plus a rate-limited LinkedIn path with jitter. Contract: stdout is only a JSON array; diagnostics go to stderr as warnings.
 - **3-provider / 4-tier LLM failover (`llmRouter.ts`):** native Node `fetch` across Gemini primary (`gemini-3.5-flash-lite`) -> Gemini fallback (`gemma-4-31b-it`) -> Groq (`openai/gpt-oss-20b`) -> local Ollama (`qwen3:8b`), skipping tiers without keys, stripping reasoning blocks/code fences, and validating JSON with Zod.
-- **Deterministic SDET quality gate (`qualityGate.ts`):** blocks clichés, placeholders, unowned/hallucinated skills, length violations, and drafts missing a real proof point (`Playwright`, `Instagram`, `vivahvedh`, `TypeScript`, `Docker`, `ISTQB`). Failed drafts retry once with issues fed back; unresolved ones go to manual review.
+- **Micro-storytelling outreach (`outreachService.ts` + `mobile-bot/Code.gs`):** every draft follows a 3-beat arc — grounded personalization hook from real role/company/location/JD facts, one authentic builder micro-story (release QA + Playwright/TypeScript, or AI QA tooling only when the JD mentions it), and a close that weaves in the dynamic LWD countdown plus a low-friction question. Beat 1 never invents product stories or tech stacks when JD notes are sparse. LinkedIn notes target 200–265 chars with a 280-char hard cap.
+- **Deterministic SDET quality gate (`qualityGate.ts`):** mirrored in the mobile bot. Enforces 3 blank-line-separated body paragraphs, a 75–120 word email target with a hard 130-word cap, 280-char LinkedIn notes, 85-char subjects, and at least one real proof point (`Playwright`, `Instagram`, `vivahvedh`, `TypeScript`, `Docker`, `ISTQB`). Blocks clichés, placeholders, unowned/hallucinated skills (including Java and Selenium), and over-length drafts. Failed drafts retry once with issues fed back; unresolved ones go to manual review.
 - **Google Sheets CRM (`sheetsService.ts`):** single-batch reads, normalized dedupe, formula-safe `RAW` writes, and exponential backoff on 429/5xx. No SQLite or other database.
 - **Gmail SMTP guardrails (`mailerService.ts`):** plain-text email with resume attachment; `dry_run` on by default; live sends enforce `daily_email_cap` against IST-day `EMAIL_SENT`/`FOLLOWUP_SENT` log rows and lock rows as `SENDING` before SMTP. Follow-ups trigger after 4 days, max 2, only for `SENT`, unreplied leads.
 - **24/7 mobile bot (`mobile-bot/Code.gs`):** standalone Google Apps Script bot. Paste a LinkedIn hiring post -> structured lead + email + LinkedIn note drafted with Gemini and Groq failover -> same deterministic JS quality gate -> deduped and appended to `Leads`. Commands: `/next`, `/status`; inline buttons: **Approve**, **Send Now**, **Skip**. A 15-minute cloud trigger sends at most one `APPROVED` email per tick during 9:00 AM–6:30 PM IST, with a script lock, daily cap, dry-run redirect, Drive resume attachment, and one-line Telegram confirmation.
-- **Privacy, CI, and UI smoke test:** sanitized `profile.example.json` fallback keeps CI secret-free; GitHub Actions runs backend typecheck/tests/build, frontend build, and Python syntax check; a mocked Playwright test verifies the dashboard header, dry-run badge, live LinkedIn note counter, and approval `PATCH`.
+- **Privacy, CI, and UI smoke test:** sanitized `profile.example.json` fallback keeps CI secret-free; GitHub Actions runs backend typecheck/tests/build, frontend build, and Python syntax check; a mocked Playwright test verifies the dashboard header, dry-run badge, live 130-word email / 280-char LinkedIn note counters, and approval `PATCH`.
 
 ## Tech Stack
 
@@ -100,7 +99,7 @@ Required groups:
 
 Never commit `.env`; only `.env.example` is tracked.
 
-Contact enrichment (free, zero-key by default): no `SERPER_API_KEY` or `HUNTER_API_KEY` is needed. With both blank, leads missing `recruiter_email` or `linkedin_url` are enriched from JD notes, public DuckDuckGo HTML X-Ray search, and official company website/careers/contact pages with DNS MX verification (Serper and Hunter.io stay disabled). Use the dashboard `Find Contact` button, `POST /api/leads/:rowIndex/enrich`, or let `processNewLeads` enrich high-fit leads automatically. Existing sheet tabs/columns are unchanged; found backup profiles are appended to `notes` under `Suggested Contacts:`.
+Contact enrichment is free and zero-key by default: no `SERPER_API_KEY` or `HUNTER_API_KEY` is needed. Use the dashboard `Find Contact` button, `POST /api/leads/:rowIndex/enrich`, or let `processNewLeads` enrich high-fit leads automatically. Existing sheet tabs/columns are unchanged; found backup profiles are appended to `notes` under `Suggested Contacts:`. See [Contact Enrichment & Free Hunter.io Setup](#contact-enrichment--free-hunterio-setup) for the full pipeline.
 
 ### 3. Add the candidate profile
 
@@ -135,6 +134,16 @@ npm --prefix frontend run dev
 
 Follow [`mobile-bot/SETUP.md`](mobile-bot/SETUP.md). It walks through pasting `Code.gs` into the Sheet's Apps Script project, setting Script Properties (no secrets in code), uploading the resume to Drive, deploying the Web App, registering the webhook with `setWebhook`, running `checkSetup()`, and creating the 15-minute `processOneApprovedEmail` trigger.
 
+## Contact Enrichment & Free Hunter.io Setup
+
+`enrichmentService.ts` fills only missing `recruiter_name`, `recruiter_email`, or `linkedin_url` values, in three cost-ordered steps:
+
+1. **Free JD + company website extraction (zero keys):** parses emails and LinkedIn URLs already present in the JD/notes, discovers the official company site, scrapes `/careers` and `/contact`, filters junk/portal addresses, and verifies candidate domains with DNS MX checks.
+2. **Free LinkedIn X-Ray (zero keys by default):** searches DuckDuckGo HTML for the recruiter profile, fills the top clean result, and appends alternate profiles to `notes` under `Suggested Contacts:`. Optional `SERPER_API_KEY` upgrades the search provider; if nothing is found, the dashboard exposes a 1-click **Find on LinkedIn ↗** fallback.
+3. **Optional free Hunter.io fallback:** set `HUNTER_API_KEY` in `.env` (free tier: 50 credits/month). Hunter is called **only** when steps 1–2 found no valid email and an official company domain is known — never for job portals (`naukri.com`, `indeed.com`, `linkedin.com`, `glassdoor.com`) or free webmail (`gmail.com`, etc.). It first tries **Email Finder** when a real recruiter name + domain are known (accepts only confident >= 70, non-junk results that pass MX), then falls back to **Domain Search** prioritizing HR/recruiting contacts by confidence (with clean `careers@`/`jobs@`/`hr@`/`talent@` fallback) and backfills a missing recruiter name or LinkedIn URL. Results are cached in memory per domain / name+domain so repeated clicks never double-call Hunter in one session. A 401, 429/402 quota limit, or timeout degrades gracefully with a non-fatal status note (e.g. `Hunter quota reached — using free fallback only`) and never leaks the API key; `/api/health` exposes only a boolean `hunterConfigured` flag.
+
+Leave `HUNTER_API_KEY` blank to keep enrichment fully zero-key.
+
 ## Commands & Verification
 
 From the repo root:
@@ -147,8 +156,8 @@ npm --prefix frontend run build
 npm --prefix frontend run test:e2e
 ```
 
-- Backend tests are hermetic (47 tests across `phase1`/`phase2`/`phase3`/`enrichment`); they inject fake Sheets clients, transporters, LLM/fetch, and MX resolvers, and need no `.env`, network, Google credentials, or Ollama.
-- Playwright starts Vite and mocks `**/api/**` (`/api/health`, `/api/leads`, `/api/followups/due`, `/api/mailer/status`, `/api/scrape`, `/api/leads/process`, `/api/metrics/sync`, `POST /api/leads/:rowIndex/enrich`, `PATCH /api/leads/:rowIndex`, send-one, follow-ups, and batch endpoints), then checks the LWD countdown, `DRY RUN: ON` badge, live `X / 280 chars` LinkedIn note counter, button visibility/disabled matrix across tabs, header/batch busy/cap states, the URL-only sniper guard toast, `Find Contact` enrichment updates and LinkedIn fallback link, and `PATCH /api/leads/:rowIndex` actions. One-time browser install from `frontend/`: `npx playwright install chromium`.
+- Backend tests are hermetic (60 tests across `phase1`/`phase2`/`phase3`/`enrichment`); they inject fake Sheets clients, transporters, LLM/fetch, and MX resolvers, and need no `.env`, network, Google credentials, or Ollama.
+- Playwright starts Vite and mocks `**/api/**` (`/api/health`, `/api/leads`, `/api/followups/due`, `/api/mailer/status`, `/api/scrape`, `/api/leads/process`, `/api/metrics/sync`, `POST /api/leads/:rowIndex/enrich`, `PATCH /api/leads/:rowIndex`, send-one, follow-ups, and batch endpoints), then runs 13 tests checking the LWD countdown, `DRY RUN: ON` badge, live 130-word email body / `X / 280 chars` LinkedIn note counters, button visibility/disabled matrix across tabs, header/batch busy/cap states, the URL-only sniper guard toast, `Find Contact` enrichment updates and LinkedIn fallback link, and `PATCH /api/leads/:rowIndex` actions. One-time browser install from `frontend/`: `npx playwright install chromium`.
 - Single backend test: from `backend/`, run `npx vitest run src/__tests__/phase2.test.ts` (add `-t "name"` for one case).
 - Python scraper syntax check: `python -m py_compile scraper/fetch_jobs.py`.
 - `mobile-bot/Code.gs` is standalone Apps Script; deploy it directly in the Sheet, not through Node.
@@ -158,7 +167,7 @@ npm --prefix frontend run test:e2e
 - **Secrets stay local:** `.gitignore` excludes `.env`/`.env.*` (except `.env.example`), `secrets/`, service-account JSONs, PDFs under `assets/` (except `.gitkeep`), `backend/src/config/profile.json`, virtualenvs, build output, and test artifacts. Never stage or log private files.
 - **Dry-run default:** `Config.dry_run` missing/blank means dry-run. Only exact `TRUE` is dry-run; any other value (e.g. `FALSE`) sends live. Dry-run redirects to `TEST_RECIPIENT_EMAIL`, prefixes subjects with `[DRY RUN -> <original>]`, logs separately, and never updates live counters/`sent_at`.
 - **Human approval:** nothing is emailed automatically without explicit approval (`Approve for Batch`/`Send Now` or Telegram buttons). Local senders lock rows as `SENDING` before handoff and enforce the IST-day `daily_email_cap`; dry-run uses a fixed 2-second batch delay.
-- **Truthful drafting:** the prompt and quality gates separate 2+ years of manual/release QA from hands-on Playwright/TypeScript automation work and block unowned skills or clichés. Do not weaken the gate to improve pass rate.
+- **Truthful drafting:** the prompt and quality gates separate 2+ years of manual/release QA from hands-on Playwright/TypeScript automation work and block unowned skills, clichés, hallucinated stories/tech stacks, and over-length drafts (130-word email cap, 280-char LinkedIn note cap). Do not weaken the gate to improve pass rate.
 - **Telegram allowlist:** every `doPost(e)` checks `ALLOWED_CHAT_ID` and silently returns HTTP 200 for anything else. Script Properties hold all bot credentials; error messages redact token/key values.
 - **No live testing against real credentials:** use unit tests, Playwright mocks, or dry-run when validating changes. Do not run scrape/batch/follow-up flows against real accounts just to test.
 

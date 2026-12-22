@@ -16,6 +16,10 @@ import {
 } from '../services/qualityGate.js';
 import {
   SNIPER_POST_TEXT_REQUIRED_MESSAGE,
+  buildLeadDraftUserPrompt,
+  buildSystemPrompt,
+  calculateDaysLeftToLwd,
+  getNoticePeriodLine,
   ingestHiringPost,
   normalizeDraftForLead,
   processNewLeads,
@@ -27,9 +31,9 @@ const profile: CandidateProfile = loadCandidateProfile();
 
 const validDraft = {
   email_subject: 'Playwright QA Engineer — Sarthak Kumbhar',
-  email_body: `Hi Priya,\n\nI spent 2+ years testing Instagram across Android, iOS, web, and VR-Oculus, and build Playwright + TypeScript frameworks with POM and GitHub Actions CI. I am ISTQB Foundation certified and serving notice period (LWD: Jan 25, 2027). Happy to share a quick Playwright sample if relevant.\n\nBest,\n${profile.name}`,
+  email_body: `Hi Priya,\n\nI saw the Playwright QA Engineer role at Acme in Mumbai, especially the focus on release speed across mobile and web.\n\nIn my 2+ years of release QA at Instagram, I validated weekly builds across Android, iOS, foldables, web, and VR hardware, spotted manual regression bottlenecks, and built a Playwright + TypeScript UI/API framework with storageState, POM, and GitHub Actions CI to automate those flows cleanly.\n\nI am serving notice with a last working day of Jan 25, 2027, so I can join within 30 days and would be glad to walk you through the framework—would a short call this week work?\n\nBest,\n${profile.name}`,
   linkedin_note:
-    'Hi Priya, I saw the Playwright SDET role at Acme. I test Instagram across mobile/web/VR and automate with Playwright + TypeScript. Serving notice (LWD: Jan 25, 2027) — open to connecting?',
+    'Hi Priya, I saw the Playwright QA Engineer role at Acme and its mobile/web release focus. In 2+ years of release QA at Instagram, I built a Playwright + TypeScript UI/API framework with CI. Serving notice (LWD Jan 25, 2027) — open to connect?',
 };
 
 describe('qualityGate', () => {
@@ -54,6 +58,46 @@ describe('qualityGate', () => {
     expect(result.issues.some((i) => i.includes('i hope this email finds you well'))).toBe(true);
   });
 
+  it('rejects over-the-top storytelling clichés', () => {
+    const result = evaluateDraft(
+      {
+        ...validDraft,
+        email_body: validDraft.email_body.replace(
+          'I saw the Playwright QA Engineer role at Acme in Mumbai, especially the focus on release speed across mobile and web.',
+          'Ever since I was a kid this journey of a thousand miles felt like a game-changer; I was humbled and thrilled to share that I saw the Playwright QA Engineer role at Acme in Mumbai.',
+        ),
+      },
+      profile,
+    );
+    expect(result.passed).toBe(false);
+    expect(result.issues.some((i) => i.includes('journey of a thousand miles'))).toBe(true);
+    expect(result.issues.some((i) => i.includes('ever since i was'))).toBe(true);
+    expect(result.issues.some((i) => i.includes('humbled'))).toBe(true);
+    expect(result.issues.some((i) => i.includes('thrilled to share'))).toBe(true);
+    expect(result.issues.some((i) => i.includes('game-changer'))).toBe(true);
+  });
+
+  it('enforces the 130-word cap and 3-paragraph micro-story structure', () => {
+    const overCap = `Hi Priya,\n\nI saw the Playwright role at Acme in Mumbai and the release scope across mobile and web.\n\n${Array.from(
+      { length: 110 },
+      () => 'release',
+    ).join(' ')} testing Playwright.\n\nServing notice (LWD Jan 25, 2027); open to a quick chat?\n\nBest,\n${profile.name}`;
+    const overCapResult = evaluateDraft({ ...validDraft, email_body: overCap }, profile);
+    expect(overCapResult.passed).toBe(false);
+    expect(overCapResult.issues.some((i) => i.includes('exceeds 130 words'))).toBe(true);
+
+    const [greeting, hook, story, close, signoff] = validDraft.email_body.split('\n\n');
+    const twoParagraphs = [greeting, `${hook} ${story}`, close, signoff].join('\n\n');
+    const twoParagraphResult = evaluateDraft(
+      { ...validDraft, email_body: twoParagraphs },
+      profile,
+    );
+    expect(twoParagraphResult.passed).toBe(false);
+    expect(twoParagraphResult.issues.some((i) => i.includes('3 short body paragraphs'))).toBe(
+      true,
+    );
+  });
+
   it('rejects hallucinated unowned skills like Selenium and PyTorch without false-matching JavaScript', () => {
     const withUnowned = evaluateDraft(
       {
@@ -71,7 +115,7 @@ describe('qualityGate', () => {
     const withJavaScript = evaluateDraft(
       {
         ...validDraft,
-        email_body: `Hi Priya,\n\nI automate end-to-end tests in Playwright, TypeScript, and JavaScript, plus API checks in Postman and Docker setups. Serving notice period (LWD: Jan 25, 2027) and happy to share my GitHub repo if useful.\n\nBest,\n${profile.name}`,
+        email_body: `Hi Priya,\n\nI saw the QA Automation Engineer role at Acme and its mix of UI and API coverage across web releases.\n\nIn my 2+ years of release QA at Instagram, I automated end-to-end checks in Playwright, TypeScript, and JavaScript, added API checks in Postman, and kept Docker test environments consistent with GitHub Actions CI.\n\nI am serving notice with a last working day of Jan 25, 2027, and would be glad to share my GitHub repo—would a short chat this week work?\n\nBest,\n${profile.name}`,
       },
       profile,
     );
@@ -149,6 +193,62 @@ describe('qualityGate', () => {
   });
 });
 
+describe('storytelling prompt builder', () => {
+  it('includes JD facts, the 3-beat arc, anti-hallucination rules, and dynamic LWD context', () => {
+    const lwdDate = '2027-02-15';
+    const daysLeft = calculateDaysLeftToLwd(lwdDate, new Date('2027-01-20T05:00:00.000Z'));
+    const noticeLine = getNoticePeriodLine(daysLeft, lwdDate);
+    expect(noticeLine).toContain('LWD: Feb 15');
+    expect(noticeLine).not.toContain('Jan 25');
+
+    const systemPrompt = buildSystemPrompt(profile, noticeLine, lwdDate);
+    expect(systemPrompt).toContain('BEAT 1');
+    expect(systemPrompt).toContain('BEAT 2');
+    expect(systemPrompt).toContain('BEAT 3');
+    expect(systemPrompt).toContain('STRICT ANTI-HALLUCINATION');
+    expect(systemPrompt).toContain('NEVER invent fake product stories');
+    expect(systemPrompt).toContain('75-120 words');
+    expect(systemPrompt).toContain('hard max 130 words');
+    expect(systemPrompt).toContain('200-265 characters');
+    expect(systemPrompt).toContain('LWD Feb 15');
+    expect(systemPrompt).not.toContain('Jan 25');
+    expect(systemPrompt).toContain('journey of a thousand miles');
+    expect(systemPrompt).toContain('humbled');
+    expect(systemPrompt).toContain('thrilled to share');
+
+    const lead: Lead = {
+      rowIndex: 2,
+      lead_id: 'LEAD-PROMPT',
+      source: 'linkedin',
+      market_track: 'India-Remote',
+      company: 'Acme QA Labs',
+      role: 'SDET - Playwright',
+      location: 'Remote (India)',
+      job_url: 'https://jobs.acme.example/role/123',
+      recruiter_name: 'Priya Sharma',
+      recruiter_email: '',
+      linkedin_url: '',
+      fit_score: '5',
+      resume_track: 'SDET_PLAYWRIGHT',
+      email_subject: '',
+      email_body: '',
+      linkedin_note: '',
+      eval_status: '',
+      status: 'NEW',
+      sent_at: '',
+      followup_count: '0',
+      replied: '',
+      notes: 'Playwright + TypeScript API automation, 3 mobile releases per week.',
+    };
+    const userPrompt = buildLeadDraftUserPrompt(lead);
+    expect(userPrompt).toContain('Acme QA Labs');
+    expect(userPrompt).toContain('SDET - Playwright');
+    expect(userPrompt).toContain('Remote (India)');
+    expect(userPrompt).toContain('3 mobile releases per week');
+    expect(userPrompt).toContain('Beat 1 must anchor only on the real facts');
+  });
+});
+
 describe('outreachService guards', () => {
   it('rejects URL-only hiring posts before calling the LLM', async () => {
     const urlOnly = 'https://www.linkedin.com/jobs/view/1234567890';
@@ -213,7 +313,7 @@ describe('outreachService guards', () => {
 
     const result = await processNewLeads(1, {
       sheetsService: {
-        getConfig: vi.fn().mockResolvedValue({ lwd_date: '2027-01-25' }),
+        getConfig: vi.fn().mockResolvedValue({ lwd_date: '2027-02-15' }),
         getAllLeads: vi.fn().mockResolvedValue([lead]),
         appendLeads: vi.fn(),
         updateLeadRow,
@@ -224,10 +324,12 @@ describe('outreachService guards', () => {
         schema: z.ZodType<T, z.ZodTypeDef, unknown>,
       ) => Promise<LlmJsonResult<T>>,
       profile,
-      now: () => new Date('2026-12-20T05:00:00.000Z'),
+      now: () => new Date('2027-01-20T05:00:00.000Z'),
     });
 
     expect(messagesSeen.join('\n')).toContain('https://jobs.acme.example/role/123');
+    expect(messagesSeen.join('\n')).toContain('LWD Feb 15');
+    expect(messagesSeen.join('\n')).not.toContain('Jan 25');
     expect(result.lowFitCount).toBe(1);
     expect(result.results[0]?.fit_score).toBe(2);
     expect(result.results[0]?.status).toBe('SKIPPED_LOW_FIT');

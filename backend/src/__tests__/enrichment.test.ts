@@ -1,15 +1,20 @@
 import type { AddressInfo } from 'node:net';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import { loadCandidateProfile } from '../config/profileLoader.js';
 import { createApp } from '../server.js';
 import {
+  HUNTER_INVALID_KEY_NOTE,
+  HUNTER_QUOTA_NOTE,
+  HUNTER_TIMEOUT_NOTE,
   emptyEnrichmentResult,
   enrichLeadContact,
   extractEmailsFromText,
   extractLinkedInProfileUrls,
+  isHunterEligibleDomain,
   parseDuckDuckGoHtml,
   parseLinkedInResults,
+  resetHunterEnrichmentCache,
   type EnrichmentResult,
 } from '../services/enrichmentService.js';
 import type { ChatMessage, LlmJsonResult } from '../services/llmRouter.js';
@@ -96,13 +101,12 @@ const genericDraft = {
   fit_score: 5,
   resume_track: 'SDET_PLAYWRIGHT' as const,
   email_subject: 'SDET - Playwright — Serving Notice (LWD Jan 25) | Sarthak Kumbhar',
-  email_body:
-    'I saw your SDET opening at Acme QA Labs. I bring 2+ years of manual and release QA testing Instagram across Android, iOS, web, and VR, plus hands-on Playwright and TypeScript automation with Page Object Model and GitHub Actions CI, and I built and deployed vivahvedh.com with Docker. I am serving notice with a last working day of Jan 25, 2027. Would you be open to a short chat this week?',
+  email_body: `Hi there,\n\nI saw your SDET opening at Acme QA Labs and the focus on release quality across mobile and web.\n\nIn my 2+ years of release QA at Instagram, I validated weekly builds across Android, iOS, web, and VR hardware and built a Playwright + TypeScript UI/API framework with POM and GitHub Actions CI, plus a Dockerized side project at vivahvedh.com.\n\nI am serving notice with a last working day of Jan 25, 2027, and would be glad to share more—would a short chat this week work?\n\nBest,\n${profile.name}`,
   linkedin_note:
-    'Hi there, I saw your SDET opening and would love to connect about the Playwright role and my QA experience.',
+    'Hi there, I saw the SDET opening at Acme QA Labs. In 2+ years of release QA at Instagram I built a Playwright + TypeScript UI/API framework with CI. Serving notice (LWD Jan 25, 2027) — open to connect?',
 };
 
-const validEmailBodyWithGenericGreeting = `Hi there,\n\nI saw your SDET opening at Acme QA Labs. I bring 2+ years of manual and release QA testing Instagram across Android, iOS, web, and VR, plus hands-on Playwright and TypeScript automation with Page Object Model and GitHub Actions CI, and I built and deployed vivahvedh.com with Docker. I am serving notice with a last working day of Jan 25, 2027. Would you be open to a short chat this week?\n\nBest,\nSarthak Kumbhar`;
+const validEmailBodyWithGenericGreeting = genericDraft.email_body;
 
 describe('enrichment text extraction', () => {
   it('extracts plain and obfuscated emails and LinkedIn URLs while filtering junk', () => {
@@ -441,18 +445,338 @@ describe('enrichment LinkedIn X-Ray search', () => {
 });
 
 describe('enrichment optional Hunter.io fallback', () => {
+  beforeEach(() => {
+    resetHunterEnrichmentCache();
+  });
+
+  const mxOk = () => vi.fn(async () => [{ exchange: 'mx.acme.com', priority: 10 }]);
+
+  function hunterFetch(options: {
+    hunter?: (url: string, init?: RequestInit) => Response | Promise<Response>;
+    calls?: string[];
+    xrayResults?: Array<{ title: string; url: string }>;
+    siteResults?: Array<{ title: string; url: string }>;
+    pages?: Record<string, string>;
+  }): typeof fetch {
+    return mockFetch((url, init) => {
+      options.calls?.push(url);
+      if (url.startsWith('https://html.duckduckgo.com/html/')) {
+        const decoded = decodeURIComponent(url);
+        if (decoded.includes('site:linkedin.com/in')) {
+          return htmlResponse(ddgHtml(options.xrayResults ?? []));
+        }
+        const siteResults = options.siteResults ?? [
+          { title: 'Acme QA Labs', url: 'https://www.acme.com/' },
+        ];
+        return htmlResponse(ddgHtml(siteResults));
+      }
+      if (options.pages && url in options.pages) {
+        const html = options.pages[url];
+        return html ? htmlResponse(html) : new Response('', { status: 404 });
+      }
+      if (url.startsWith('https://www.acme.com')) {
+        return htmlResponse('<html><body>Welcome to Acme QA Labs. No email here.</body></html>');
+      }
+      if (url.startsWith('https://api.hunter.io/')) {
+        if (options.hunter) {
+          return options.hunter(url, init);
+        }
+        return jsonResponse({ data: { emails: [] } });
+      }
+      return new Response('', { status: 404 });
+    });
+  }
+
   it('prefers HR/recruiting emails from Hunter only when HUNTER_API_KEY is provided', async () => {
     const buildFetch = (calls: string[]) =>
-      mockFetch((url) => {
-        calls.push(url);
-        if (url.startsWith('https://html.duckduckgo.com/html/')) {
-          return htmlResponse(
-            ddgHtml([{ title: 'Acme QA Labs', url: 'https://www.acme.com/' }]),
-          );
+      hunterFetch({
+        calls,
+        hunter: (url) => {
+          if (url.startsWith('https://api.hunter.io/v2/domain-search')) {
+            return jsonResponse({
+              data: {
+                emails: [
+                  {
+                    value: 'sales@acme.com',
+                    confidence: 90,
+                    department: 'sales',
+                    position: 'Sales Lead',
+                    first_name: 'Sam',
+                    last_name: 'Lee',
+                  },
+                  {
+                    value: 'priya@acme.com',
+                    confidence: 82,
+                    department: 'hr',
+                    position: 'Technical Recruiter',
+                    first_name: 'Priya',
+                    last_name: 'Sharma',
+                  },
+                ],
+              },
+            });
+          }
+          return new Response('', { status: 404 });
+        },
+      });
+
+    const callsWithKey: string[] = [];
+    const result = await enrichLeadContact(
+      makeLead({ linkedin_url: 'https://www.linkedin.com/in/priya-sharma' }),
+      {
+        fetchImpl: buildFetch(callsWithKey),
+        hunterApiKey: 'hunter-test-key',
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(result.recruiter_email).toBe('priya@acme.com');
+    expect(result.recruiter_name).toBe('Priya Sharma');
+    expect(result.sources).toContain('hunter');
+    expect(result.status_notes).toEqual([]);
+    const hunterUrl = callsWithKey.find((url) =>
+      url.startsWith('https://api.hunter.io/v2/domain-search'),
+    );
+    expect(hunterUrl).toContain('domain=acme.com');
+    expect(hunterUrl).toContain('api_key=hunter-test-key');
+
+    const callsWithoutKey: string[] = [];
+    const resultWithoutKey = await enrichLeadContact(
+      makeLead({ linkedin_url: 'https://www.linkedin.com/in/priya-sharma' }),
+      {
+        fetchImpl: buildFetch(callsWithoutKey),
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(resultWithoutKey.recruiter_email).toBe('');
+    expect(callsWithoutKey.some((url) => url.includes('api.hunter.io'))).toBe(false);
+  });
+
+  it('skips Hunter when free website scraping already found an email', async () => {
+    const calls: string[] = [];
+    const fetchImpl = hunterFetch({
+      calls,
+      pages: {
+        'https://www.acme.com/careers':
+          '<html><body>Careers: write to <a href="mailto:careers@acme.com">careers@acme.com</a></body></html>',
+      },
+    });
+
+    const result = await enrichLeadContact(
+      makeLead({ linkedin_url: 'https://www.linkedin.com/in/priya-sharma' }),
+      {
+        fetchImpl,
+        hunterApiKey: 'hunter-test-key',
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(result.recruiter_email).toBe('careers@acme.com');
+    expect(result.sources).toContain('website');
+    expect(result.sources).not.toContain('hunter');
+    expect(calls.some((url) => url.includes('api.hunter.io'))).toBe(false);
+  });
+
+  it('calls email-finder first when recruiter name and company domain are known, and caches it', async () => {
+    const calls: string[] = [];
+    const hunterCalls: string[] = [];
+    const fetchImpl = hunterFetch({
+      calls,
+      hunter: (url) => {
+        hunterCalls.push(url);
+        if (url.startsWith('https://api.hunter.io/v2/email-finder')) {
+          return jsonResponse({
+            data: {
+              email: 'priya@acme.com',
+              score: 92,
+              first_name: 'Priya',
+              last_name: 'Sharma',
+              linkedin_url: 'https://www.linkedin.com/in/priya-sharma',
+            },
+          });
         }
-        if (url.startsWith('https://www.acme.com')) {
-          return htmlResponse('<html><body>Welcome to Acme QA Labs.</body></html>');
+        return jsonResponse({ data: { emails: [] } });
+      },
+    });
+
+    const lead = makeLead({
+      recruiter_name: 'Priya Sharma',
+      linkedin_url: 'https://www.linkedin.com/in/priya-sharma',
+    });
+    const options = {
+      fetchImpl,
+      hunterApiKey: 'hunter-test-key',
+      resolveMx: mxOk(),
+      sleep: async () => undefined,
+      searchSpacingMs: 0,
+    };
+
+    const result = await enrichLeadContact(lead, options);
+    expect(result.recruiter_email).toBe('priya@acme.com');
+    // Existing recruiter_name on the lead is preserved and not returned as a new field.
+    expect(result.recruiter_name).toBe('');
+    expect(result.sources).toContain('hunter');
+    expect(hunterCalls).toHaveLength(1);
+    expect(hunterCalls[0]).toContain('/v2/email-finder');
+    expect(hunterCalls[0]).toContain('domain=acme.com');
+    expect(hunterCalls[0]).toContain('first_name=Priya');
+    expect(hunterCalls[0]).toContain('last_name=Sharma');
+    expect(hunterCalls.some((url) => url.includes('domain-search'))).toBe(false);
+
+    // Repeated enrich click on the same person/domain must not double-call Hunter.
+    const secondResult = await enrichLeadContact(lead, options);
+    expect(secondResult.recruiter_email).toBe('priya@acme.com');
+    expect(hunterCalls).toHaveLength(1);
+  });
+
+  it('falls back to domain-search after an Email Finder miss, prioritizes HR, and backfills LinkedIn', async () => {
+    const hunterCalls: string[] = [];
+    const fetchImpl = hunterFetch({
+      xrayResults: [],
+      hunter: (url) => {
+        hunterCalls.push(url);
+        if (url.startsWith('https://api.hunter.io/v2/email-finder')) {
+          return jsonResponse({ data: { email: '', score: 0 } });
         }
+        if (url.startsWith('https://api.hunter.io/v2/domain-search')) {
+          return jsonResponse({
+            data: {
+              emails: [
+                {
+                  value: 'sales@acme.com',
+                  confidence: 95,
+                  department: 'sales',
+                  position: 'Sales Lead',
+                  first_name: 'Sam',
+                  last_name: 'Lee',
+                },
+                {
+                  value: 'priya@acme.com',
+                  confidence: 84,
+                  department: 'hr',
+                  position: 'Technical Recruiter',
+                  first_name: 'Priya',
+                  last_name: 'Sharma',
+                  linkedin: 'linkedin.com/in/priya-sharma',
+                },
+              ],
+            },
+          });
+        }
+        return new Response('', { status: 404 });
+      },
+    });
+
+    const result = await enrichLeadContact(
+      makeLead({
+        recruiter_name: 'Priya Sharma',
+        linkedin_url: '',
+      }),
+      {
+        fetchImpl,
+        hunterApiKey: 'hunter-test-key',
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(hunterCalls).toHaveLength(2);
+    expect(hunterCalls[0]).toContain('/v2/email-finder');
+    expect(hunterCalls[1]).toContain('/v2/domain-search');
+    expect(result.recruiter_email).toBe('priya@acme.com');
+    // The lead already had the recruiter name; only the missing LinkedIn URL is backfilled.
+    expect(result.recruiter_name).toBe('');
+    expect(result.linkedin_url).toBe('https://www.linkedin.com/in/priya-sharma');
+    expect(result.sources).toContain('hunter');
+  });
+
+  it('skips Email Finder when no recruiter name is known and backfills name/LinkedIn from domain-search', async () => {
+    const hunterCalls: string[] = [];
+    const fetchImpl = hunterFetch({
+      xrayResults: [],
+      hunter: (url) => {
+        hunterCalls.push(url);
+        if (url.startsWith('https://api.hunter.io/v2/domain-search')) {
+          return jsonResponse({
+            data: {
+              emails: [
+                {
+                  value: 'rahul.verma@acme.com',
+                  confidence: 88,
+                  department: 'hr',
+                  position: 'Talent Acquisition Specialist',
+                  first_name: 'Rahul',
+                  last_name: 'Verma',
+                  linkedin: 'https://linkedin.com/in/rahul-verma',
+                },
+              ],
+            },
+          });
+        }
+        return new Response('', { status: 404 });
+      },
+    });
+
+    const result = await enrichLeadContact(
+      makeLead({ recruiter_name: '', linkedin_url: '' }),
+      {
+        fetchImpl,
+        hunterApiKey: 'hunter-test-key',
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(hunterCalls).toHaveLength(1);
+    expect(hunterCalls[0]).toContain('/v2/domain-search');
+    expect(result.recruiter_email).toBe('rahul.verma@acme.com');
+    expect(result.recruiter_name).toBe('Rahul Verma');
+    expect(result.linkedin_url).toBe('https://www.linkedin.com/in/rahul-verma');
+  });
+
+  it('never calls Email Finder for generic names like "Hiring Team"', async () => {
+    const hunterCalls: string[] = [];
+    const fetchImpl = hunterFetch({
+      hunter: (url) => {
+        hunterCalls.push(url);
+        if (url.startsWith('https://api.hunter.io/v2/domain-search')) {
+          return jsonResponse({ data: { emails: [] } });
+        }
+        return new Response('', { status: 404 });
+      },
+    });
+
+    const result = await enrichLeadContact(
+      makeLead({
+        recruiter_name: 'Hiring Team',
+        linkedin_url: 'https://www.linkedin.com/in/priya-sharma',
+      }),
+      {
+        fetchImpl,
+        hunterApiKey: 'hunter-test-key',
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(result.recruiter_email).toBe('');
+    expect(hunterCalls).toHaveLength(1);
+    expect(hunterCalls[0]).toContain('/v2/domain-search');
+  });
+
+  it('falls back to clean careers/jobs/hr/talent mailboxes when no recruiting contact matches', async () => {
+    const fetchImpl = hunterFetch({
+      hunter: (url) => {
         if (url.startsWith('https://api.hunter.io/v2/domain-search')) {
           return jsonResponse({
             data: {
@@ -462,56 +786,178 @@ describe('enrichment optional Hunter.io fallback', () => {
                   confidence: 90,
                   department: 'sales',
                   position: 'Sales Lead',
-                  first_name: 'Sam',
-                  last_name: 'Lee',
                 },
                 {
-                  value: 'priya@acme.com',
-                  confidence: 82,
-                  department: 'hr',
-                  position: 'Technical Recruiter',
-                  first_name: 'Priya',
-                  last_name: 'Sharma',
+                  value: 'careers@acme.com',
+                  confidence: 60,
+                  department: '',
+                  position: '',
+                },
+                {
+                  value: 'support@acme.com',
+                  confidence: 99,
+                  department: '',
+                  position: '',
                 },
               ],
             },
           });
         }
         return new Response('', { status: 404 });
-      });
+      },
+    });
 
-    const callsWithKey: string[] = [];
     const result = await enrichLeadContact(
       makeLead({ linkedin_url: 'https://www.linkedin.com/in/priya-sharma' }),
       {
-        fetchImpl: buildFetch(callsWithKey),
+        fetchImpl,
         hunterApiKey: 'hunter-test-key',
-        resolveMx: vi.fn(async () => []),
+        resolveMx: mxOk(),
         sleep: async () => undefined,
         searchSpacingMs: 0,
       },
     );
 
-    expect(result.recruiter_email).toBe('priya@acme.com');
-    expect(result.recruiter_name).toBe('Priya Sharma');
+    expect(result.recruiter_email).toBe('careers@acme.com');
     expect(result.sources).toContain('hunter');
-    const hunterUrl = callsWithKey.find((url) => url.startsWith('https://api.hunter.io/v2/domain-search'));
-    expect(hunterUrl).toContain('domain=acme.com');
-    expect(hunterUrl).toContain('api_key=hunter-test-key');
+  });
 
-    const callsWithoutKey: string[] = [];
-    const resultWithoutKey = await enrichLeadContact(
+  it('handles Hunter 429 quota gracefully without leaking the API key and caches the miss', async () => {
+    const hunterCalls: string[] = [];
+    const fetchImpl = hunterFetch({
+      hunter: (url) => {
+        hunterCalls.push(url);
+        return new Response(
+          JSON.stringify({ errors: [{ id: 'too_many_requests', details: 'hunter-secret-key' }] }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    const lead = makeLead({ linkedin_url: 'https://www.linkedin.com/in/priya-sharma' });
+    const options = {
+      fetchImpl,
+      hunterApiKey: 'hunter-secret-key',
+      resolveMx: mxOk(),
+      sleep: async () => undefined,
+      searchSpacingMs: 0,
+    };
+
+    const result = await enrichLeadContact(lead, options);
+    expect(result.recruiter_email).toBe('');
+    expect(result.sources).not.toContain('hunter');
+    expect(result.status_notes).toContain(HUNTER_QUOTA_NOTE);
+    expect(JSON.stringify(result)).not.toContain('hunter-secret-key');
+    expect(hunterCalls).toHaveLength(1);
+
+    const secondResult = await enrichLeadContact(lead, options);
+    expect(secondResult.recruiter_email).toBe('');
+    expect(secondResult.status_notes).toContain(HUNTER_QUOTA_NOTE);
+    expect(hunterCalls).toHaveLength(1);
+  });
+
+  it('handles Hunter 401 invalid key gracefully and skips domain-search', async () => {
+    const hunterCalls: string[] = [];
+    const fetchImpl = hunterFetch({
+      hunter: (url) => {
+        hunterCalls.push(url);
+        return new Response(JSON.stringify({ errors: [{ id: 'unauthorized' }] }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    const result = await enrichLeadContact(
+      makeLead({
+        recruiter_name: 'Priya Sharma',
+        linkedin_url: 'https://www.linkedin.com/in/priya-sharma',
+      }),
+      {
+        fetchImpl,
+        hunterApiKey: 'hunter-invalid-key',
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(result.recruiter_email).toBe('');
+    expect(result.status_notes).toContain(HUNTER_INVALID_KEY_NOTE);
+    expect(JSON.stringify(result)).not.toContain('hunter-invalid-key');
+    expect(hunterCalls).toHaveLength(1);
+    expect(hunterCalls[0]).toContain('/v2/email-finder');
+  });
+
+  it('handles Hunter timeouts gracefully', async () => {
+    const fetchImpl = hunterFetch({
+      hunter: (_url, init) => {
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (signal) {
+            if (signal.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            signal.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError')),
+            );
+          }
+        });
+      },
+    });
+
+    const result = await enrichLeadContact(
       makeLead({ linkedin_url: 'https://www.linkedin.com/in/priya-sharma' }),
       {
-        fetchImpl: buildFetch(callsWithoutKey),
-        resolveMx: vi.fn(async () => []),
+        fetchImpl,
+        hunterApiKey: 'hunter-test-key',
+        timeoutMs: 50,
+        resolveMx: mxOk(),
         sleep: async () => undefined,
         searchSpacingMs: 0,
       },
     );
 
-    expect(resultWithoutKey.recruiter_email).toBe('');
-    expect(callsWithoutKey.some((url) => url.includes('api.hunter.io'))).toBe(false);
+    expect(result.recruiter_email).toBe('');
+    expect(result.status_notes).toContain(HUNTER_TIMEOUT_NOTE);
+  });
+
+  it('skips Hunter when no eligible official domain is resolved and rejects portals/webmail', async () => {
+    expect(isHunterEligibleDomain('acme.com')).toBe(true);
+    for (const badDomain of [
+      'naukri.com',
+      'www.indeed.com',
+      'linkedin.com',
+      'glassdoor.com',
+      'gmail.com',
+      'outlook.com',
+      'not-a-domain',
+    ]) {
+      expect(isHunterEligibleDomain(badDomain)).toBe(false);
+    }
+
+    const calls: string[] = [];
+    const fetchImpl = hunterFetch({
+      calls,
+      siteResults: [
+        { title: 'Acme on Naukri', url: 'https://www.naukri.com/job/123' },
+        { title: 'Acme on LinkedIn', url: 'https://www.linkedin.com/company/acme' },
+      ],
+    });
+
+    const result = await enrichLeadContact(
+      makeLead({ linkedin_url: 'https://www.linkedin.com/in/priya-sharma' }),
+      {
+        fetchImpl,
+        hunterApiKey: 'hunter-test-key',
+        resolveMx: mxOk(),
+        sleep: async () => undefined,
+        searchSpacingMs: 0,
+      },
+    );
+
+    expect(result.recruiter_email).toBe('');
+    expect(calls.some((url) => url.includes('api.hunter.io'))).toBe(false);
   });
 });
 
@@ -536,6 +982,7 @@ describe('processNewLeads enrichment integration', () => {
       suggested_contacts: [],
       notes: '',
       sources: ['website'],
+      status_notes: [],
     }));
     const callLlm = vi.fn(
       async (): Promise<LlmJsonResult<unknown>> => ({
@@ -634,6 +1081,7 @@ describe('POST /api/leads/:rowIndex/enrich', () => {
       suggested_contacts: ['Rahul Verma — https://www.linkedin.com/in/rahul-verma'],
       notes: 'Original notes\nSuggested Contacts:\n- Rahul Verma — https://www.linkedin.com/in/rahul-verma',
       sources: ['linkedin'],
+      status_notes: [],
     }));
     const app = createApp({
       sheetsService: {
@@ -707,6 +1155,7 @@ describe('POST /api/leads/:rowIndex/enrich', () => {
         suggested_contacts: [],
         notes: '',
         sources: ['website'],
+        status_notes: [],
       })),
     });
 

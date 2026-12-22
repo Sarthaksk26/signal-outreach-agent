@@ -26,6 +26,7 @@ export interface EnrichmentSummary {
   foundEmail: boolean;
   foundLinkedIn: boolean;
   message: string;
+  statusNotes: string[];
 }
 
 export interface BuiltEnrichmentUpdates extends EnrichmentSummary {
@@ -158,7 +159,11 @@ export function buildEnrichmentUpdates(
     message = 'Found recruiter name';
   }
 
-  return { updates, updatedFields, foundEmail, foundLinkedIn, foundName, message };
+  const statusNotes = Array.isArray(enrichment.status_notes)
+    ? enrichment.status_notes.map((note) => String(note)).filter(Boolean)
+    : [];
+
+  return { updates, updatedFields, foundEmail, foundLinkedIn, foundName, message, statusNotes };
 }
 
 function normalizeEnrichmentResult(value: EnrichmentResult | null | undefined): EnrichmentResult {
@@ -175,6 +180,9 @@ function normalizeEnrichmentResult(value: EnrichmentResult | null | undefined): 
       : [],
     notes: String(value.notes ?? ''),
     sources: Array.isArray(value.sources) ? value.sources.map((item) => String(item)) : [],
+    status_notes: Array.isArray(value.status_notes)
+      ? value.status_notes.map((item) => String(item))
+      : [],
   };
 }
 
@@ -233,6 +241,7 @@ export function createLeadsRouter(deps: LeadsRouterDependencies): Router {
           foundEmail: built.foundEmail,
           foundLinkedIn: built.foundLinkedIn,
           message: built.message,
+          statusNotes: built.statusNotes,
         };
         res.json({ ok: true, lead, ...summary, summary });
       } catch (error) {

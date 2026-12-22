@@ -190,6 +190,8 @@ export function createApp(deps: CreateAppDependencies = {}) {
         ok: true,
         config,
         daysLeftToLwd,
+        hunterConfigured: Boolean(String(process.env.HUNTER_API_KEY ?? '').trim()),
+        serperConfigured: Boolean(String(process.env.SERPER_API_KEY ?? '').trim()),
       });
     } catch (error) {
       next(error);

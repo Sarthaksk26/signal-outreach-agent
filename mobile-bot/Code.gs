@@ -649,6 +649,7 @@ function findDuplicateLead_(candidate, existingLeads) {
 var CLICHE_PATTERNS = [
   { label: 'delve', pattern: /\bdelve\b/i },
   { label: 'thrilled', pattern: /\bthrilled\b/i },
+  { label: 'thrilled to share', pattern: /\bthrilled to share\b/i },
   { label: 'synergy', pattern: /\bsynergy\b/i },
   { label: 'leverage', pattern: /\bleverage\b/i },
   { label: 'testament', pattern: /\btestament\b/i },
@@ -658,6 +659,9 @@ var CLICHE_PATTERNS = [
   { label: 'ninja', pattern: /\bninja\b/i },
   { label: 'cutting-edge', pattern: /\bcutting-edge\b/i },
   { label: 'game-changer', pattern: /\bgame-changer\b/i },
+  { label: 'journey of a thousand miles', pattern: /\bjourney of a thousand miles\b/i },
+  { label: 'ever since i was', pattern: /\bever since i was\b/i },
+  { label: 'humbled', pattern: /\bhumbled\b/i },
   { label: 'esteemed', pattern: /\besteemed\b/i },
   { label: 'robust', pattern: /\brobust\b/i },
 ];
@@ -792,10 +796,10 @@ function evaluateDraft_(draft, profile) {
   }
 
   var bodyWords = countWords_(body);
-  if (bodyWords < 25) {
-    issues.push('email_body is too short (' + bodyWords + ' words; minimum 25)');
-  } else if (bodyWords > 100) {
-    issues.push('email_body exceeds 100 words (' + bodyWords + ' words)');
+  if (bodyWords < 60) {
+    issues.push('email_body is too short (' + bodyWords + ' words; minimum 60)');
+  } else if (bodyWords > 130) {
+    issues.push('email_body exceeds 130 words (' + bodyWords + ' words)');
   }
 
   if (linkedinNote.length < 30) {
@@ -810,6 +814,14 @@ function evaluateDraft_(draft, profile) {
   }
   if (!/\n\s*\n/.test(normalizedBody)) {
     issues.push('email_body must use blank lines between paragraphs');
+  }
+  var paragraphBlocks = normalizedBody.split(/\n\s*\n/).filter(function (block) {
+    return String(block || '').trim().length > 0;
+  });
+  if (paragraphBlocks.length < 5) {
+    issues.push(
+      'email_body must use 3 short body paragraphs (hook, micro-story, close) separated by blank lines'
+    );
   }
   var expectedSignoff = 'Best,\n' + profile.name;
   if (normalizedBody.slice(-expectedSignoff.length) !== expectedSignoff) {
@@ -840,22 +852,28 @@ function evaluateDraft_(draft, profile) {
 
 function buildSystemPrompt_(noticeLine, lwdDateIso) {
   var lwdParts = formatLwdParts_(lwdDateIso);
+  var lwdShort = lwdParts.short || 'LWD';
   return [
-    'You are drafting concise, human-sounding job outreach on behalf of the candidate below.',
+    'You are writing concise, human micro-storytelling job outreach on behalf of the candidate below.',
+    'Every email must read like a real person sharing one specific story, never a buzzword dump.',
     'STRICT RULES:',
     '- Return ONLY a valid JSON object with exact keys: recruiter_name, recruiter_email, company, role, location, market_track, fit_score, resume_track, email_subject, email_body, linkedin_note. No markdown fences or prose.',
     '- NEVER claim skills not in allowed_skills: ' + CANDIDATE_PROFILE.allowedSkills.join(', ') + '.',
     '- Do NOT mention Selenium, Cypress, Katalon, Appium, PyTorch, TensorFlow, Kubernetes, Terraform, Java, C#, Ruby, Golang, or Rust.',
-    '- NEVER use clichés: delve, thrilled, synergy, leverage, testament, I hope this email finds you well, passionate, rockstar, ninja, cutting-edge, game-changer, esteemed, robust.',
+    '- NEVER use clichés: delve, thrilled, thrilled to share, synergy, leverage, testament, I hope this email finds you well, passionate, rockstar, ninja, cutting-edge, game-changer, journey of a thousand miles, ever since I was, humbled, esteemed, robust.',
     '- NEVER leave placeholders like [name], [company], [role], {{...}}, undefined, null, or TBD.',
     '- Plain text only (no HTML, no bullet spam, no emojis).',
+    '- STRICT ANTI-HALLUCINATION: NEVER invent fake product stories ("I have used your app for years"), fake familiarity, or guessed tech stacks that are absent from the job post. If the post is sparse, anchor Beat 1 cleanly on the exact role, company, and location.',
     '- NEVER claim "2 years of Playwright automation experience" or inflate durations.',
     '- Frame experience truthfully: 2+ years of manual/release QA testing Instagram across Android, iOS, web, and VR-Oculus is SEPARATE from hands-on Playwright + TypeScript E2E/API automation (Page Object Model, storage-state auth, custom fixtures, GitHub Actions CI) and live Dockerized full-stack experience (vivahvedh.com).',
-    '- email_subject: recruiter-scannable, under 80 chars, pattern: "<Role> — Serving Notice (LWD ' + lwdParts.short + ') | Sarthak Kumbhar".',
+    '- email_subject: recruiter-scannable, under 85 chars, pattern: "<Role> — Serving Notice (LWD ' + lwdShort + ') | ' + CANDIDATE_PROFILE.name + '".',
     '- If the job description or post clearly requires 5+ years of minimum experience, set fit_score to 2 or lower (candidate has ~2.5 years).',
-    '- email_body: 40-89 words (strictly under 90 words, max 100), direct and peer-to-peer.',
-    '- Format email_body exactly as: "Hi <Name>,\\n\\n<body>\\n\\nBest,\\nSarthak Kumbhar". Use blank lines between paragraphs; never return a single wall of text.',
-    '- linkedin_note: 60-260 characters (strictly <= 280 chars).',
+    '- email_body: target 75-120 words, hard max 130 words. Use exactly 3 short body paragraphs separated by blank lines (a 3-beat micro-story arc):',
+    '  BEAT 1 — Grounded personalization hook (1-2 sentences): anchor on a real detail from the job title, company, location, or post text (release speed, mobile/web scope, Playwright/API automation needs). No invented product stories or guessed stacks.',
+    '  BEAT 2 — One real builder micro-story (2-3 sentences): tell one concise, authentic story from the candidate profile that matches the role instead of listing buzzwords. QA / Automation angle: 2+ years validating weekly releases across Android, iOS, foldables, web, and VR hardware, spotting manual regression bottlenecks, and building a Playwright + TypeScript UI/API framework (storageState, POM, GitHub Actions CI) to automate those flows cleanly. AI QA / Tooling angle (only when the post mentions AI/modern QA tooling): pair 2+ years of release QA with building an open-source Playwright-tested AI outreach tool with a deterministic quality gate so drafts cannot hallucinate skills.',
+    '  BEAT 3 — Dynamic notice context & soft close (1-2 sentences): weave availability in naturally and end with a low-friction question.',
+    '- Format email_body exactly as: "Hi <Name>,\\n\\n<Beat 1>\\n\\n<Beat 2>\\n\\n<Beat 3>\\n\\nBest,\\n' + CANDIDATE_PROFILE.name + '". Use blank lines between paragraphs; never return a single wall of text.',
+    '- linkedin_note: target 200-265 characters (strictly <= 280 chars). Structure: "Hi <Name>," (or "Hi!") + specific role/company tie-in + one tight micro-story proof line + notice/availability + warm sign-off.',
     '- Include at least one concrete proof point from the profile (Playwright, Instagram, vivahvedh, TypeScript, Docker, or ISTQB).',
     '- Include availability naturally: "' + noticeLine + '".',
     '',
@@ -869,9 +887,10 @@ function buildSystemPrompt_(noticeLine, lwdDateIso) {
 
 function buildSniperUserPrompt_(rawPost, regexEmail) {
   return [
-    'Extract structured hiring lead details from this raw LinkedIn hiring post AND draft personalized outreach.',
+    'Extract structured hiring lead details from this raw LinkedIn hiring post AND draft micro-storytelling outreach.',
     'Return ONLY a valid JSON object with exact keys:',
     'recruiter_name, recruiter_email, company, role, location, market_track, fit_score, resume_track, email_subject, email_body, linkedin_note.',
+    'Beat 1 must anchor only on facts from the post (role, company, location, scope); never invent product usage or tech stack details.',
     'market_track MUST be one of: "India-Local", "India-Remote", "Global-Remote", "Intl-Relocation".',
     'resume_track MUST be one of: "SDET_PLAYWRIGHT", "AI_QA".',
     'fit_score MUST be an integer from 1 to 5.',

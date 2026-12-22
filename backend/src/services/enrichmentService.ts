@@ -44,6 +44,8 @@ export interface EnrichmentResult {
   /** Full updated notes string when backup contacts were appended; '' when unchanged. */
   notes: string;
   sources: string[];
+  /** Non-fatal diagnostics, e.g. Hunter quota or timeout fallback notes. */
+  status_notes: string[];
 }
 
 export function emptyEnrichmentResult(): EnrichmentResult {
@@ -54,6 +56,7 @@ export function emptyEnrichmentResult(): EnrichmentResult {
     suggested_contacts: [],
     notes: '',
     sources: [],
+    status_notes: [],
   };
 }
 
@@ -814,98 +817,480 @@ function createMxChecker(resolveMx: ResolveMxFn, timeoutMs: number) {
   };
 }
 
-interface HunterEmailResult {
+export const HUNTER_QUOTA_NOTE = 'Hunter quota reached — using free fallback only';
+export const HUNTER_INVALID_KEY_NOTE = 'Hunter API key rejected — using free fallback only';
+export const HUNTER_TIMEOUT_NOTE = 'Hunter timed out — using free fallback only';
+export const HUNTER_ERROR_NOTE = 'Hunter lookup failed — using free fallback only';
+export const HUNTER_MX_NOTE = 'Hunter email failed MX verification — using free fallback only';
+
+export interface HunterLookupResult {
   email: string;
   name: string;
+  linkedin_url: string;
+  confidence: number;
+  source: 'email-finder' | 'domain-search';
 }
 
-async function findHunterEmail(
+type HunterFailure = 'quota' | 'invalid_key' | 'timeout' | 'error' | 'mx' | 'miss';
+
+interface HunterCallOutcome {
+  contact: HunterLookupResult | null;
+  failure: HunterFailure | null;
+  note: string;
+}
+
+type HunterFetchOutcome =
+  | { kind: 'ok'; data: unknown }
+  | { kind: 'quota' }
+  | { kind: 'invalid_key' }
+  | { kind: 'timeout' }
+  | { kind: 'error' };
+
+interface HunterCandidate {
+  email: string;
+  confidence: number;
+  firstName: string;
+  lastName: string;
+  name: string;
+  position: string;
+  department: string;
+  linkedinUrl: string;
+}
+
+const hunterEmailFinderCache = new Map<string, HunterCallOutcome>();
+const hunterDomainSearchCache = new Map<string, HunterCallOutcome>();
+let hunterAccountBlock: { kind: 'quota' | 'invalid_key'; note: string } | null = null;
+
+/** Clears the per-process Hunter caches (used by tests). */
+export function resetHunterEnrichmentCache(): void {
+  hunterEmailFinderCache.clear();
+  hunterDomainSearchCache.clear();
+  hunterAccountBlock = null;
+}
+
+const FREE_WEBMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'yahoo.co.in',
+  'ymail.com',
+  'hotmail.com',
+  'outlook.com',
+  'live.com',
+  'msn.com',
+  'icloud.com',
+  'me.com',
+  'mac.com',
+  'protonmail.com',
+  'proton.me',
+  'aol.com',
+  'zoho.com',
+  'mail.com',
+  'gmx.com',
+  'yandex.com',
+  'rediffmail.com',
+]);
+
+const HUNTER_GENERIC_NAME_TOKENS = new Set([
+  'hiring',
+  'team',
+  'recruiter',
+  'recruiting',
+  'recruitment',
+  'talent',
+  'acquisition',
+  'hr',
+  'human',
+  'resources',
+  'people',
+  'unknown',
+  'there',
+  'manager',
+  'lead',
+  'head',
+  'staffing',
+  'careers',
+  'jobs',
+  'admin',
+  'info',
+  'support',
+  'contact',
+  'company',
+]);
+
+const HUNTER_RECRUITING_TEXT =
+  /\b(recruit|recruiting|recruiter|recruitment|talent|acquisition|hiring|human resources|hr|people|qa manager|engineering manager)\b/i;
+
+const HUNTER_GENERIC_HIRING_LOCALS = new Set(['careers', 'jobs', 'hr', 'talent']);
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+function readStringField(record: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return '';
+}
+
+function readNumberField(record: Record<string, unknown>, ...keys: string[]): number {
+  for (const key of keys) {
+    const value = record[key];
+    const num = typeof value === 'number' ? value : Number(value);
+    if (Number.isFinite(num)) {
+      return num;
+    }
+  }
+  return 0;
+}
+
+function parseHunterCandidate(raw: unknown): HunterCandidate {
+  const record = asRecord(raw);
+  const email = readStringField(record, 'value', 'email').toLowerCase();
+  const firstName = readStringField(record, 'first_name', 'firstName');
+  const lastName = readStringField(record, 'last_name', 'lastName');
+  const name =
+    readStringField(record, 'name') ||
+    [firstName, lastName].filter(Boolean).join(' ').trim();
+  const linkedinRaw = readStringField(record, 'linkedin_url', 'linkedin');
+  return {
+    email,
+    confidence: readNumberField(record, 'confidence', 'score'),
+    firstName,
+    lastName,
+    name,
+    position: readStringField(record, 'position', 'title'),
+    department: readStringField(record, 'department'),
+    linkedinUrl: extractLinkedInProfileUrls(linkedinRaw)[0] ?? '',
+  };
+}
+
+function parseHunterEmailFinderContact(data: unknown): HunterCandidate | null {
+  const payload = asRecord(asRecord(data).data);
+  if (Object.keys(payload).length === 0) {
+    return null;
+  }
+  const candidate = parseHunterCandidate(payload);
+  return candidate.email ? candidate : null;
+}
+
+function parseHunterDomainSearchContacts(data: unknown): HunterCandidate[] {
+  const payload = asRecord(asRecord(data).data);
+  const emails = payload.emails;
+  if (!Array.isArray(emails)) {
+    return [];
+  }
+  return emails.map((item) => parseHunterCandidate(item));
+}
+
+function isHunterRecruitingContact(candidate: HunterCandidate): boolean {
+  const department = candidate.department.toLowerCase();
+  const position = candidate.position.toLowerCase();
+  if (
+    department === 'hr' ||
+    department === 'human_resources' ||
+    department === 'human resources' ||
+    department === 'recruiting' ||
+    department === 'recruitment' ||
+    department === 'talent'
+  ) {
+    return true;
+  }
+  if (/recruit|talent|hiring|people/.test(department)) {
+    return true;
+  }
+  return HUNTER_RECRUITING_TEXT.test(`${position} ${department}`);
+}
+
+function isHunterGenericHiringAddress(email: string): boolean {
+  const at = email.indexOf('@');
+  if (at <= 0) {
+    return false;
+  }
+  return HUNTER_GENERIC_HIRING_LOCALS.has(email.slice(0, at).toLowerCase());
+}
+
+function selectHunterDomainSearchContact(
+  candidates: readonly HunterCandidate[],
   domain: string,
-  apiKey: string,
+): HunterCandidate | null {
+  const valid = candidates.filter((candidate) => {
+    if (!candidate.email || isJunkEmail(candidate.email)) {
+      return false;
+    }
+    if (!isSameDomainEmail(candidate.email, domain)) {
+      return false;
+    }
+    return candidate.confidence >= 50;
+  });
+
+  const recruiting = valid
+    .filter((candidate) => isHunterRecruitingContact(candidate))
+    .sort((a, b) => b.confidence - a.confidence);
+  if (recruiting[0]) {
+    return recruiting[0];
+  }
+
+  const generic = valid
+    .filter((candidate) => isHunterGenericHiringAddress(candidate.email))
+    .sort((a, b) => b.confidence - a.confidence);
+  return generic[0] ?? null;
+}
+
+export function isHunterEligibleDomain(domain: string): boolean {
+  const clean = String(domain ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, '');
+  if (!clean || !clean.includes('.') || /\s/.test(clean)) {
+    return false;
+  }
+  if (isBlockedHost(clean)) {
+    return false;
+  }
+  const root = getRootDomain(clean);
+  if (!root.includes('.') || isBlockedHost(root)) {
+    return false;
+  }
+  if (FREE_WEBMAIL_DOMAINS.has(clean) || FREE_WEBMAIL_DOMAINS.has(root)) {
+    return false;
+  }
+  for (const junkDomain of JUNK_EMAIL_DOMAINS) {
+    if (clean === junkDomain || clean.endsWith(`.${junkDomain}`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractHunterFirstLastName(
+  rawName: string,
+): { firstName: string; lastName: string } | null {
+  const cleaned = String(rawName ?? '')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\s[-–—|/]\s.*$/, ' ')
+    .replace(/\b(?:linkedin|profile)\b/gi, ' ')
+    .replace(/[^A-Za-z\u00C0-\u024F' .-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) {
+    return null;
+  }
+  const parts = cleaned.split(' ').filter(Boolean);
+  if (parts.length < 2 || parts.length > 4) {
+    return null;
+  }
+  const lowerTokens = parts.map((part) => part.toLowerCase());
+  if (lowerTokens.some((token) => HUNTER_GENERIC_NAME_TOKENS.has(token))) {
+    return null;
+  }
+  const firstName = parts[0] ?? '';
+  const lastName = parts[parts.length - 1] ?? '';
+  if (firstName.length < 2 || lastName.length < 2) {
+    return null;
+  }
+  return { firstName, lastName };
+}
+
+async function fetchHunterJson(
+  url: string,
   fetchImpl: typeof fetch,
   timeoutMs: number,
-): Promise<HunterEmailResult | null> {
+): Promise<HunterFetchOutcome> {
   try {
-    const url = `https://api.hunter.io/v2/domain-search?domain=${encodeURIComponent(
-      domain,
-    )}&api_key=${encodeURIComponent(apiKey)}&limit=10`;
-    const data = await runWithTimeout(async (signal) => {
+    return await runWithTimeout(async (signal) => {
       const response = await fetchImpl(url, {
         method: 'GET',
         signal,
         headers: { Accept: 'application/json' },
       });
-      if (!response || !response.ok) {
-        return null;
+      if (!response) {
+        return { kind: 'error' as const };
       }
-      return (await response.json()) as unknown;
+      if (response.status === 401) {
+        return { kind: 'invalid_key' as const };
+      }
+      if (response.status === 402 || response.status === 429) {
+        return { kind: 'quota' as const };
+      }
+      if (!response.ok) {
+        return { kind: 'error' as const };
+      }
+      try {
+        return { kind: 'ok' as const, data: (await response.json()) as unknown };
+      } catch {
+        return { kind: 'error' as const };
+      }
     }, timeoutMs);
-    if (!data || typeof data !== 'object') {
-      return null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const name = error instanceof Error ? error.name : '';
+    if (name === 'AbortError' || /timeout|aborted/i.test(message)) {
+      return { kind: 'timeout' };
     }
-    const emails = (data as { data?: { emails?: unknown } }).data?.emails;
-    if (!Array.isArray(emails)) {
-      return null;
-    }
-    const candidates = emails
-      .map((item) => {
-        const record = (item ?? {}) as {
-          value?: unknown;
-          confidence?: unknown;
-          position?: unknown;
-          department?: unknown;
-          first_name?: unknown;
-          last_name?: unknown;
-          type?: unknown;
-        };
-        return {
-          value: String(record.value ?? '').trim().toLowerCase(),
-          confidence: Number(record.confidence ?? 0) || 0,
-          position: String(record.position ?? ''),
-          department: String(record.department ?? ''),
-          firstName: String(record.first_name ?? '').trim(),
-          lastName: String(record.last_name ?? '').trim(),
-          type: String(record.type ?? ''),
-        };
-      })
-      .filter(
-        (candidate) =>
-          candidate.value !== '' &&
-          !isJunkEmail(candidate.value) &&
-          candidate.confidence >= 70,
-      );
-    if (candidates.length === 0) {
-      return null;
-    }
-    const isRecruiting = (candidate: (typeof candidates)[number]): boolean => {
-      const department = candidate.department.toLowerCase();
-      const position = candidate.position.toLowerCase();
-      if (department === 'hr' || department === 'human_resources' || department === 'human resources') {
-        return true;
-      }
-      return /recruit|talent|hiring|human resources|\bhr\b|people/i.test(`${department} ${position}`);
-    };
-    candidates.sort((a, b) => {
-      const recruitDiff = Number(isRecruiting(b)) - Number(isRecruiting(a));
-      if (recruitDiff !== 0) {
-        return recruitDiff;
-      }
-      return b.confidence - a.confidence;
-    });
-    const best = candidates[0];
-    if (!best) {
-      return null;
-    }
-    if (!isRecruiting(best) && best.confidence < 85) {
-      return null;
-    }
-    return {
-      email: best.value,
-      name: [best.firstName, best.lastName].filter(Boolean).join(' '),
-    };
-  } catch {
-    return null;
+    return { kind: 'error' };
   }
+}
+
+function mapHunterFailure(kind: 'quota' | 'invalid_key' | 'timeout' | 'error'): HunterCallOutcome {
+  if (kind === 'quota') {
+    const note = HUNTER_QUOTA_NOTE;
+    hunterAccountBlock = { kind: 'quota', note };
+    return { contact: null, failure: 'quota', note };
+  }
+  if (kind === 'invalid_key') {
+    const note = HUNTER_INVALID_KEY_NOTE;
+    hunterAccountBlock = { kind: 'invalid_key', note };
+    return { contact: null, failure: 'invalid_key', note };
+  }
+  if (kind === 'timeout') {
+    return { contact: null, failure: 'timeout', note: HUNTER_TIMEOUT_NOTE };
+  }
+  return { contact: null, failure: 'error', note: HUNTER_ERROR_NOTE };
+}
+
+async function findHunterEmailByPerson(
+  domain: string,
+  firstName: string,
+  lastName: string,
+  apiKey: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  mxChecker: (domain: string) => Promise<boolean>,
+): Promise<HunterCallOutcome> {
+  const cacheKey = `${domain.toLowerCase()}|${firstName.toLowerCase()}|${lastName.toLowerCase()}`;
+  const cached = hunterEmailFinderCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  if (hunterAccountBlock) {
+    return {
+      contact: null,
+      failure: hunterAccountBlock.kind,
+      note: hunterAccountBlock.note,
+    };
+  }
+
+  const params = new URLSearchParams({
+    domain,
+    first_name: firstName,
+    last_name: lastName,
+    api_key: apiKey,
+  });
+  const fetched = await fetchHunterJson(
+    `https://api.hunter.io/v2/email-finder?${params.toString()}`,
+    fetchImpl,
+    timeoutMs,
+  );
+
+  let outcome: HunterCallOutcome;
+  if (fetched.kind === 'ok') {
+    const candidate = parseHunterEmailFinderContact(fetched.data);
+    if (
+      !candidate ||
+      !candidate.email ||
+      isJunkEmail(candidate.email) ||
+      candidate.confidence < 70 ||
+      !isSameDomainEmail(candidate.email, domain)
+    ) {
+      outcome = { contact: null, failure: 'miss', note: '' };
+    } else {
+      const mxOk = await mxChecker(extractDomain(candidate.email) || domain);
+      if (!mxOk) {
+        outcome = { contact: null, failure: 'mx', note: HUNTER_MX_NOTE };
+      } else {
+        const displayName =
+          candidate.name ||
+          [candidate.firstName, candidate.lastName].filter(Boolean).join(' ').trim() ||
+          `${firstName} ${lastName}`;
+        outcome = {
+          contact: {
+            email: candidate.email,
+            name: displayName,
+            linkedin_url: candidate.linkedinUrl,
+            confidence: candidate.confidence,
+            source: 'email-finder',
+          },
+          failure: null,
+          note: '',
+        };
+      }
+    }
+  } else {
+    outcome = mapHunterFailure(fetched.kind);
+  }
+
+  hunterEmailFinderCache.set(cacheKey, outcome);
+  return outcome;
+}
+
+async function findHunterDomainEmail(
+  domain: string,
+  apiKey: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  mxChecker: (domain: string) => Promise<boolean>,
+): Promise<HunterCallOutcome> {
+  const cacheKey = domain.toLowerCase();
+  const cached = hunterDomainSearchCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  if (hunterAccountBlock) {
+    return {
+      contact: null,
+      failure: hunterAccountBlock.kind,
+      note: hunterAccountBlock.note,
+    };
+  }
+
+  const params = new URLSearchParams({
+    domain,
+    limit: '10',
+    api_key: apiKey,
+  });
+  const fetched = await fetchHunterJson(
+    `https://api.hunter.io/v2/domain-search?${params.toString()}`,
+    fetchImpl,
+    timeoutMs,
+  );
+
+  let outcome: HunterCallOutcome;
+  if (fetched.kind === 'ok') {
+    const selected = selectHunterDomainSearchContact(
+      parseHunterDomainSearchContacts(fetched.data),
+      domain,
+    );
+    if (!selected) {
+      outcome = { contact: null, failure: 'miss', note: '' };
+    } else {
+      const mxOk = await mxChecker(extractDomain(selected.email) || domain);
+      if (!mxOk) {
+        outcome = { contact: null, failure: 'mx', note: HUNTER_MX_NOTE };
+      } else {
+        outcome = {
+          contact: {
+            email: selected.email,
+            name: selected.name,
+            linkedin_url: selected.linkedinUrl,
+            confidence: selected.confidence,
+            source: 'domain-search',
+          },
+          failure: null,
+          note: '',
+        };
+      }
+    }
+  } else {
+    outcome = mapHunterFailure(fetched.kind);
+  }
+
+  hunterDomainSearchCache.set(cacheKey, outcome);
+  return outcome;
 }
 
 async function runEnrichment(
@@ -928,6 +1313,7 @@ async function runEnrichment(
   const hunterKey = String(options.hunterApiKey ?? envHunter).trim();
   const deadline = Date.now() + overallTimeoutMs;
   const hasTime = () => Date.now() < deadline;
+  const mxChecker = createMxChecker(resolveMx, timeoutMs);
 
   const originalNotes = String(lead.notes ?? '');
   const originalName = String(lead.recruiter_name ?? '').trim();
@@ -1035,7 +1421,6 @@ async function runEnrichment(
       if (site) {
         officialDomain = site.rootDomain;
         result.sources.push(`website-search:${site.provider}`);
-        const mxChecker = createMxChecker(resolveMx, timeoutMs);
         const base = site.origin.replace(/\/+$/, '');
         const pages = [base, `${base}/careers`, `${base}/contact`];
         for (const pageUrl of pages) {
@@ -1073,13 +1458,70 @@ async function runEnrichment(
     }
   }
 
-  // Step C: optional Hunter.io fallback when a key is configured and email is still empty.
-  if (!hasEmail() && hasTime() && hunterKey && officialDomain) {
-    const hunter = await findHunterEmail(officialDomain, hunterKey, fetchImpl, timeoutMs);
-    if (hunter) {
-      result.recruiter_email = hunter.email;
-      if (!hasName() && hunter.name) {
-        result.recruiter_name = hunter.name;
+  // Step C: optional credit-safe Hunter.io fallback. Only runs when a key is
+  // configured, free text/website scraping found no email, and we resolved a
+  // real official company domain (never job portals or free webmail domains).
+  if (!hasEmail() && hasTime() && hunterKey && isHunterEligibleDomain(officialDomain)) {
+    const pushHunterNote = (note: string) => {
+      if (note && !result.status_notes.includes(note)) {
+        result.status_notes.push(note);
+      }
+    };
+    const currentName = result.recruiter_name || originalName;
+    const nameParts = extractHunterFirstLastName(currentName);
+    let hunterContact: HunterLookupResult | null = null;
+
+    // Step C1: Email Finder when a real recruiter name + company domain are known.
+    if (nameParts) {
+      const finder = await findHunterEmailByPerson(
+        officialDomain,
+        nameParts.firstName,
+        nameParts.lastName,
+        hunterKey,
+        fetchImpl,
+        timeoutMs,
+        mxChecker,
+      );
+      pushHunterNote(finder.note);
+      if (finder.contact) {
+        hunterContact = finder.contact;
+      } else if (
+        finder.failure !== 'quota' &&
+        finder.failure !== 'invalid_key' &&
+        finder.failure !== 'mx' &&
+        hasTime()
+      ) {
+        // Step C2: Domain Search when Email Finder had no confident match.
+        const search = await findHunterDomainEmail(
+          officialDomain,
+          hunterKey,
+          fetchImpl,
+          timeoutMs,
+          mxChecker,
+        );
+        pushHunterNote(search.note);
+        hunterContact = search.contact;
+      }
+    } else if (hasTime()) {
+      // Step C2 directly when no usable recruiter name is known.
+      const search = await findHunterDomainEmail(
+        officialDomain,
+        hunterKey,
+        fetchImpl,
+        timeoutMs,
+        mxChecker,
+      );
+      pushHunterNote(search.note);
+      hunterContact = search.contact;
+    }
+
+    if (hunterContact) {
+      result.recruiter_email = hunterContact.email;
+      if (!hasName() && hunterContact.name) {
+        result.recruiter_name = hunterContact.name;
+      }
+      if (!hasLinkedIn() && hunterContact.linkedin_url) {
+        result.linkedin_url = hunterContact.linkedin_url;
       }
       result.sources.push('hunter');
     }
@@ -1127,6 +1569,7 @@ export async function enrichLeadContact(
     ...result,
     suggested_contacts: [...result.suggested_contacts],
     sources: [...result.sources],
+    status_notes: [...result.status_notes],
   };
 }
 

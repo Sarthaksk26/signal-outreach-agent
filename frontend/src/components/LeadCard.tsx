@@ -333,8 +333,8 @@ export function LeadCard({
       <label className="field">
         <span className="field-label">
           <span>Email Body (plain text)</span>
-          <span className={`counter ${bodyWords > 100 ? 'over' : ''}`}>
-            {bodyWords} / 100 words
+          <span className={`counter ${bodyWords > 130 ? 'over' : ''}`}>
+            {bodyWords} / 130 words
           </span>
         </span>
         <textarea

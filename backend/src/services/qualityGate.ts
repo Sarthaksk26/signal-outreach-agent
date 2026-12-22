@@ -11,9 +11,22 @@ export interface QualityGateResult {
   issues: string[];
 }
 
+export const EMAIL_SUBJECT_MAX_CHARS = 85;
+export const EMAIL_BODY_TARGET_MIN_WORDS = 75;
+export const EMAIL_BODY_TARGET_MAX_WORDS = 120;
+export const EMAIL_BODY_MIN_WORDS = 60;
+export const EMAIL_BODY_MAX_WORDS = 130;
+export const LINKEDIN_NOTE_MIN_CHARS = 30;
+export const LINKEDIN_NOTE_TARGET_MIN_CHARS = 200;
+export const LINKEDIN_NOTE_TARGET_MAX_CHARS = 265;
+export const LINKEDIN_NOTE_MAX_CHARS = 280;
+/** Greeting + 3 body beats + signoff separated by blank lines. */
+const EMAIL_BODY_MIN_PARAGRAPH_BLOCKS = 5;
+
 const CLICHE_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
   { label: 'delve', pattern: /\bdelve\b/i },
   { label: 'thrilled', pattern: /\bthrilled\b/i },
+  { label: 'thrilled to share', pattern: /\bthrilled to share\b/i },
   { label: 'synergy', pattern: /\bsynergy\b/i },
   { label: 'leverage', pattern: /\bleverage\b/i },
   { label: 'testament', pattern: /\btestament\b/i },
@@ -26,6 +39,9 @@ const CLICHE_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
   { label: 'ninja', pattern: /\bninja\b/i },
   { label: 'cutting-edge', pattern: /\bcutting-edge\b/i },
   { label: 'game-changer', pattern: /\bgame-changer\b/i },
+  { label: 'journey of a thousand miles', pattern: /\bjourney of a thousand miles\b/i },
+  { label: 'ever since i was', pattern: /\bever since i was\b/i },
+  { label: 'humbled', pattern: /\bhumbled\b/i },
   { label: 'esteemed', pattern: /\besteemed\b/i },
   { label: 'robust', pattern: /\brobust\b/i },
 ];
@@ -178,21 +194,27 @@ export function evaluateDraft(
   // 3. Length limits
   if (subject.length === 0) {
     issues.push('email_subject is empty');
-  } else if (subject.length > 85) {
-    issues.push(`email_subject exceeds 85 chars (${subject.length})`);
+  } else if (subject.length > EMAIL_SUBJECT_MAX_CHARS) {
+    issues.push(`email_subject exceeds ${EMAIL_SUBJECT_MAX_CHARS} chars (${subject.length})`);
   }
 
   const bodyWords = countWords(body);
-  if (bodyWords < 25) {
-    issues.push(`email_body is too short (${bodyWords} words; minimum 25)`);
-  } else if (bodyWords > 100) {
-    issues.push(`email_body exceeds 100 words (${bodyWords} words)`);
+  if (bodyWords < EMAIL_BODY_MIN_WORDS) {
+    issues.push(
+      `email_body is too short (${bodyWords} words; minimum ${EMAIL_BODY_MIN_WORDS})`,
+    );
+  } else if (bodyWords > EMAIL_BODY_MAX_WORDS) {
+    issues.push(`email_body exceeds ${EMAIL_BODY_MAX_WORDS} words (${bodyWords} words)`);
   }
 
-  if (linkedinNote.length < 30) {
-    issues.push(`linkedin_note is too short (${linkedinNote.length} chars; minimum 30)`);
-  } else if (linkedinNote.length > 280) {
-    issues.push(`linkedin_note exceeds 280 chars (${linkedinNote.length} chars)`);
+  if (linkedinNote.length < LINKEDIN_NOTE_MIN_CHARS) {
+    issues.push(
+      `linkedin_note is too short (${linkedinNote.length} chars; minimum ${LINKEDIN_NOTE_MIN_CHARS})`,
+    );
+  } else if (linkedinNote.length > LINKEDIN_NOTE_MAX_CHARS) {
+    issues.push(
+      `linkedin_note exceeds ${LINKEDIN_NOTE_MAX_CHARS} chars (${linkedinNote.length} chars)`,
+    );
   }
 
   const normalizedBody = body.replace(/\r\n?/g, '\n');
@@ -201,6 +223,15 @@ export function evaluateDraft(
   }
   if (!/\n\s*\n/.test(normalizedBody)) {
     issues.push('email_body must use blank lines between paragraphs');
+  }
+  const paragraphBlocks = normalizedBody
+    .split(/\n\s*\n/)
+    .map((block) => block.trim())
+    .filter(Boolean);
+  if (paragraphBlocks.length < EMAIL_BODY_MIN_PARAGRAPH_BLOCKS) {
+    issues.push(
+      'email_body must use 3 short body paragraphs (hook, micro-story, close) separated by blank lines',
+    );
   }
   if (!normalizedBody.endsWith(`Best,\n${profile.name}`)) {
     issues.push(`email_body must end with "Best,\\n${profile.name}"`);
